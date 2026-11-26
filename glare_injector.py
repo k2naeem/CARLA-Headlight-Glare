@@ -28,6 +28,13 @@ Severity comes from the GLARE_SEVERITY environment variable (default 1.0), so
 each run can choose a level without a code change. 0 turns glare off and the
 frames reach the agent unmodified. GLARE_STRICT=1 stops the run if a frame
 would reach the agent without glare, instead of only logging it.
+
+Sun glare (sun_glare.py) is off unless GLARE_SUN is above 0; that value is its
+severity. When it is on, the injector places CARLA's sun GLARE_SUN_ALTITUDE
+degrees above the horizon (default 8, a low sun) and GLARE_SUN_OFFSET
+degrees to the right of the ego's heading at the start (default 0, straight
+ahead), keeps it there for the run, and draws its glare wherever it falls in each camera. It
+works with headlight glare on or off.
 """
 import json
 import logging
@@ -43,6 +50,9 @@ import carla
 from glare_mask_closed_loop import (
     build_camera_intrinsics, camera_detected_headlights, focal_from_K,
     geometry_glare_mask, glare, _build_star_variants, _CANON_STAR_SIZE,
+)
+from sun_glare import (
+    azimuth_for_yaw, sky_fraction, sky_test_radius_px, sun_direction, sun_glare, sun_in_camera,
 )
 
 logger = logging.getLogger(__name__)
@@ -129,20 +139,28 @@ class GlareInjector:
                     halo, starburst, veil) twice as large, 1 = the tuned look
     strict          if a frame's seg/depth never arrives, raise instead of
                     passing the frame through without glare
+    sun             sun glare severity; 0 = off (the default)
+    sun_altitude    degrees above the horizon to place the sun at
+    sun_offset      degrees right of the ego's starting heading to place it at
 
     Every apply() call is logged in self.log, with the fields the run record
-    needs: frame, camera, severity, glaring headlights, gate verdicts, and the
-    time spent waiting for seg/depth (wait_ms) and drawing glare (glare_ms).
+    needs: frame, camera, severity, glaring headlights, gate verdicts, the sun
+    (when on), and the time spent waiting for seg/depth (wait_ms) and drawing
+    glare (glare_ms).
     """
 
     def __init__(self, world, hero, sensor_specs, cameras=GLARE_CAMERAS,
                  severity=1.0, size=1.0, depth_downscale=4, max_distance=70.0,
                  min_detected_px=150, intensity=3.5, veil_strength=0.22,
-                 frame_timeout_s=2.0, strict=False):
+                 frame_timeout_s=2.0, strict=False,
+                 sun=0.0, sun_altitude=8.0, sun_offset=0.0):
         self.world = world
         self.hero = hero
         self.severity = float(severity)
         self.size = float(size)
+        self.sun = float(sun)
+        # Anything to draw? With neither glare on, frames pass through untouched.
+        self.active = self.severity > 0.0 or self.sun > 0.0
         self.depth_downscale = depth_downscale
         self.max_distance = max_distance
         self.min_detected_px = min_detected_px
@@ -171,22 +189,100 @@ class GlareInjector:
                 continue
             cam = _GlareCamera(rgb_specs[cam_id])
             # With glare off there is nothing to compute, so skip the extra cameras.
-            if self.severity > 0.0:
+            if self.active:
                 self._spawn_aux(cam)
             self.cameras[cam_id] = cam
 
         # In synchronous mode the seg/depth cameras first render on the tick
         # after they spawn. Frames up to this one can never have seg/depth.
         self._spawn_frame = (world.get_snapshot().frame
-                             if self.severity > 0.0 and self.cameras else None)
+                             if self.active and self.cameras else None)
 
         # Build the cached FFT starbursts now, so the first frame of the run is
         # not a few hundred ms slower than the rest.
-        if self.severity > 0.0:
+        if self.active:
             _build_star_variants(_CANON_STAR_SIZE)
 
-        logger.info("[GLARE] injector ready: severity %.2f on %s",
-                    self.severity, ", ".join(self.cameras) or "no cameras")
+        self._sun_angles = None      # (altitude, azimuth) the sun is held at
+        self._sun_frame = None
+        self._sun_dir = None
+        self._sun_clear = None       # ray test for a sun outside the frame, once per frame
+        if self.sun > 0.0:
+            self._place_sun(float(sun_altitude), float(sun_offset))
+
+        logger.info("[GLARE] injector ready: severity %.2f, sun %.2f on %s",
+                    self.severity, self.sun, ", ".join(self.cameras) or "no cameras")
+
+    # --- the sun -----------------------------------------------------------
+
+    def _place_sun(self, altitude, offset):
+        """Put CARLA's sun `offset` degrees right of the ego's heading, `altitude` up.
+
+        The heading is read once, now, so the sun stays fixed in the world and
+        moves across the image as the route turns, like the real sun.
+        """
+        yaw = self.hero.get_transform().rotation.yaw + offset
+        self._sun_angles = (altitude, azimuth_for_yaw(yaw))
+        self._hold_sun()
+        logger.info("[GLARE] sun placed at altitude %.1f, azimuth %.1f (world yaw %.1f)",
+                    altitude, self._sun_angles[1], yaw % 360.0)
+
+    def _hold_sun(self):
+        """Set the sun back if anything else (the route's weather) moved it.
+
+        Called before every frame's glare, i.e. before the next world tick
+        renders, so the frames are always rendered with our sun.
+        """
+        weather = self.world.get_weather()
+        altitude, azimuth = self._sun_angles
+        if (abs(weather.sun_altitude_angle - altitude) > 0.1
+                or abs((weather.sun_azimuth_angle - azimuth + 180.0) % 360.0 - 180.0) > 0.1):
+            weather.sun_altitude_angle = altitude
+            weather.sun_azimuth_angle = azimuth
+            self.world.set_weather(weather)
+
+    def _sun_state(self, frame):
+        """The sun's world direction for this frame, read once and shared by all cameras."""
+        if self._sun_frame != frame:
+            self._hold_sun()
+            self._sun_dir = sun_direction(*self._sun_angles)
+            self._sun_frame = frame
+            self._sun_clear = None
+        return self._sun_dir
+
+    def _sun_ray_clear(self, cam_loc):
+        """For a sun outside the frame, where the sky test cannot look: is the
+        straight line from the camera towards the sun free of geometry?"""
+        if self._sun_clear is None:
+            try:
+                start = carla.Location(*cam_loc)
+                d = self._sun_dir * 1000.0
+                end = carla.Location(start.x + d[0], start.y + d[1], start.z + d[2])
+                hits = self.world.cast_ray(start, end)
+                # Skip hits on the ego itself, within a few metres of the camera.
+                self._sun_clear = not any(h.location.distance(start) > 4.0 for h in hits)
+            except (AttributeError, RuntimeError):
+                self._sun_clear = True        # no ray test available: assume open sky
+        return self._sun_clear
+
+    def _apply_sun(self, cam, bgr, seg, cam_matrix, cam_loc, frame):
+        """Sun glare for one camera; returns (frame, log fields)."""
+        direction = self._sun_state(frame)
+        sun = sun_in_camera(cam_matrix, cam.K, (cam.width, cam.height), direction)
+        if direction[2] <= 0.0:
+            visible = 0.0                     # below the horizon
+        elif sun['in_frame']:
+            visible = sky_fraction(seg, sun['px'], sun['py'], sky_test_radius_px(cam.focal_px))
+        elif sun['angle_deg'] < 90.0:
+            visible = 1.0 if self._sun_ray_clear(cam_loc) else 0.0
+        else:
+            visible = 0.0                     # behind the camera
+        out = sun_glare(bgr, sun, visible, self.sun, cam.K, cam.focal_px, self.size, labels=seg)
+        fields = {'angle_deg': round(sun['angle_deg'], 1), 'in_frame': sun['in_frame'],
+                  'visible': round(visible, 2)}
+        if sun['in_frame']:
+            fields.update(px=round(sun['px']), py=round(sun['py']))
+        return out, fields
 
     # --- extra cameras -----------------------------------------------------
 
@@ -330,18 +426,20 @@ class GlareInjector:
     def apply(self, cam_id, bgr, frame):
         """Return `bgr` (H x W x 3, BGR) with glare added for this frame.
 
-        Returns the input unchanged when severity is 0, the camera is not
-        glared, or no car is allowed to glare. If the frame's seg/depth never
+        Returns the input unchanged when both headlight and sun glare are off,
+        the camera is not glared, or nothing glares in this frame. If the frame's seg/depth never
         arrives, the frame is passed through without glare and counted in
         self.missing_aux_frames (or raises, with strict=True).
         """
         cam = self.cameras.get(cam_id)
-        if cam is None or self.severity <= 0.0:
+        if cam is None or not self.active:
             return bgr
 
         entry = {'frame': int(frame), 'camera': cam_id, 'severity': self.severity, 'size': self.size,
                  'glaring_headlights': 0, 'verdicts': {}, 'aux_missing': False,
                  'warmup': False}
+        if self.sun > 0.0:
+            entry['sun_severity'] = self.sun
 
         # A frame rendered before the seg/depth cameras existed: pass it through
         # without waiting. It is warm-up, not a missing frame, so strict mode
@@ -372,29 +470,33 @@ class GlareInjector:
         # Bench2Drive hands the agent a [:, :, :3] view of a BGRA buffer. OpenCV
         # cannot read that strided view, so copy it into a contiguous array.
         rgb = np.ascontiguousarray(bgr)
+        out = bgr
 
-        records = self._vehicle_records(frame)
-        headlights, reports = camera_detected_headlights(
-            records, cam_matrix, cam.K, (cam.width, cam.height),
-            depth_map=depth, seg_labels=seg, cam_location=cam_loc,
-            require_facing=True, max_distance=self.max_distance,
-            min_detected_px=self.min_detected_px, return_reports=True,
-        )
-        for rep in reports:
-            entry['verdicts'][rep['status']] = entry['verdicts'].get(rep['status'], 0) + 1
-        entry['glaring_headlights'] = len(headlights)
+        if self.severity > 0.0:
+            records = self._vehicle_records(frame)
+            headlights, reports = camera_detected_headlights(
+                records, cam_matrix, cam.K, (cam.width, cam.height),
+                depth_map=depth, seg_labels=seg, cam_location=cam_loc,
+                require_facing=True, max_distance=self.max_distance,
+                min_detected_px=self.min_detected_px, return_reports=True,
+            )
+            for rep in reports:
+                entry['verdicts'][rep['status']] = entry['verdicts'].get(rep['status'], 0) + 1
+            entry['glaring_headlights'] = len(headlights)
 
-        if headlights:
-            # The glare code sizes everything in proportion to the focal length
-            # it is given, so scaling it scales the whole glare.
-            size_px = cam.focal_px * self.size
-            mask, rgb = geometry_glare_mask(rgb, seg, headlights, require_bright=False,
-                                            require_vehicle=True, focal_px=size_px)
-            out = glare(mask, rgb, intensity=self.intensity, headlight_pixels=headlights,
-                        veil_strength=self.veil_strength, severity=self.severity,
-                        focal_px=size_px)
-        else:
-            out = bgr
+            if headlights:
+                # The glare code sizes everything in proportion to the focal length
+                # it is given, so scaling it scales the whole glare.
+                size_px = cam.focal_px * self.size
+                mask, rgb = geometry_glare_mask(rgb, seg, headlights, require_bright=False,
+                                                require_vehicle=True, focal_px=size_px)
+                out = glare(mask, rgb, intensity=self.intensity, headlight_pixels=headlights,
+                            veil_strength=self.veil_strength, severity=self.severity,
+                            focal_px=size_px)
+                rgb = out
+
+        if self.sun > 0.0:
+            out, entry['sun'] = self._apply_sun(cam, rgb, seg, cam_matrix, cam_loc, frame)
 
         entry['glare_ms'] = round((time.perf_counter() - t0) * 1000.0, 1)
         self.log.append(entry)
@@ -482,9 +584,13 @@ class GlareMixin:
             severity = float(os.environ.get('GLARE_SEVERITY', '1.0'))
             size = float(os.environ.get('GLARE_SIZE', '1.0'))
             strict = os.environ.get('GLARE_STRICT', '0').lower() in ('1', 'true', 'yes')
+            sun = float(os.environ.get('GLARE_SUN', '0'))
+            sun_altitude = float(os.environ.get('GLARE_SUN_ALTITUDE', '8'))
+            sun_offset = float(os.environ.get('GLARE_SUN_OFFSET', '0'))
             injector = GlareInjector(CarlaDataProvider.get_world(), hero, self.sensors(),
                                      cameras=self.glare_cameras, severity=severity,
-                                     size=size, strict=strict)
+                                     size=size, strict=strict, sun=sun,
+                                     sun_altitude=sun_altitude, sun_offset=sun_offset)
             self._glare = injector
         return injector
 

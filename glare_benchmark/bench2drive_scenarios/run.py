@@ -236,7 +236,7 @@ def cmd_check(args):
     agent_file = os.path.join(*agent_module.split('.')) + '.py'
     report(os.path.exists(os.path.join(b2d, agent_file)),
            "DeepSight's agent (%s in %s), for --driver deepsight" % (agent_file, b2d), warn=True)
-    for f in ('glare_injector.py', 'glare_mask_closed_loop.py', 'deepsight_input_agent.py',
+    for f in ('glare_injector.py', 'glare_mask_closed_loop.py', 'sun_glare.py', 'deepsight_input_agent.py',
               'glare_qwen_agent.py'):
         report(os.path.exists(os.path.join(REPO, f)), '%s in %s' % (f, REPO))
 
@@ -295,6 +295,9 @@ def leaderboard_env(args, b2d, carla, run_dir, route_file, scenario_root):
         'GLARE_HEADLIGHTS': args.headlights,
         'GLARE_DEBUG_EVERY': str(args.debug_every),
         'GLARE_STRICT': '0' if args.no_strict else '1',
+        'GLARE_SUN': str(args.sun),
+        'GLARE_SUN_ALTITUDE': str(args.sun_altitude),
+        'GLARE_SUN_OFFSET': str(args.sun_offset),
         'CUDA_VISIBLE_DEVICES': str(args.gpu),
     })
     if args.driver == 'deepsight':
@@ -305,9 +308,10 @@ def leaderboard_env(args, b2d, carla, run_dir, route_file, scenario_root):
 def run_one(args, b2d, carla, scenario, out_root):
     stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
     size = '' if args.glare_size == 1.0 else 'x%g' % args.glare_size     # glare1x2 = level 1, twice the size
+    sun = '_sun%g' % args.sun if args.sun > 0 else ''                    # _sun1 = sun glare level 1
     driver = '' if args.driver == 'npc' else '_' + args.driver
-    run_dir = os.path.join(out_root, '%s_glare%g%s_%s%s_%s' % (scenario['name'], args.glare, size,
-                                                               args.headlights, driver, stamp))
+    run_dir = os.path.join(out_root, '%s_glare%g%s%s_%s%s_%s' % (scenario['name'], args.glare, size, sun,
+                                                                 args.headlights, driver, stamp))
     os.makedirs(run_dir)
     route_file = scenario['file']
     overlay = scenario_overlay(b2d) if scenario.get('custom') else None
@@ -335,8 +339,10 @@ def run_one(args, b2d, carla, scenario, out_root):
             if overlay:
                 shutil.rmtree(overlay, ignore_errors=True)
     with open(os.path.join(run_dir, 'run_info.json'), 'w', encoding='utf-8') as fh:
-        json.dump(dict(scenario, glare_level=args.glare, glare_size=args.glare_size, headlights=args.headlights,
-                       driver=args.driver, started=started,
+        sun = (dict(sun_level=args.sun, sun_altitude=args.sun_altitude, sun_offset=args.sun_offset)
+               if args.sun > 0 else {})
+        json.dump(dict(scenario, glare_level=args.glare, glare_size=args.glare_size, **sun,
+                       headlights=args.headlights, driver=args.driver, started=started,
                        finished=datetime.datetime.now().isoformat(timespec='seconds'),
                        exit_status=status), fh, indent=1)
 
@@ -363,8 +369,10 @@ def cmd_run(args):
             print('--driver deepsight keeps the scene\'s own headlights (--headlights scene).')
             args.headlights = 'scene'
     os.makedirs(out_root, exist_ok=True)
-    print('%d scenario(s), glare %g (size %g), headlights %s, driver %s -> %s'
-          % (len(scenarios), args.glare, args.glare_size, args.headlights, args.driver, out_root))
+    sun = (', sun %g at %g deg up, %g deg right' % (args.sun, args.sun_altitude, args.sun_offset)
+           if args.sun > 0 else '')
+    print('%d scenario(s), glare %g (size %g)%s, headlights %s, driver %s -> %s'
+          % (len(scenarios), args.glare, args.glare_size, sun, args.headlights, args.driver, out_root))
 
     failed = [s['name'] for s in scenarios if run_one(args, b2d, carla, s, out_root) != 0]
     print()
@@ -494,6 +502,14 @@ def main():
     r.add_argument('--glare', type=float, default=1.0, help='glare level, 0 to 2 (default 1.0)')
     r.add_argument('--glare-size', type=float, default=1.0,
                    help='glare size: 2 makes every part of the glare twice as large (default 1)')
+    r.add_argument('--sun', type=float, default=0.0,
+                   help='sun glare level, 0 to 2 (default 0 = off). Above 0 it places the sun '
+                        'and draws its glare; it works with --glare on or at 0')
+    r.add_argument('--sun-altitude', type=float, default=8.0,
+                   help='with --sun: degrees above the horizon (default 8: a low sun just above the road ahead)')
+    r.add_argument('--sun-offset', type=float, default=0.0,
+                   help="with --sun: degrees right of the ego's starting heading "
+                        '(default 0 = straight ahead; negative = left)')
     r.add_argument('--out', help='output folder (default $GLARE_OUT or ~/glare_runs)')
     r.add_argument('--headlights', choices=['low', 'high', 'scene'], default='low',
                    help="force low or high beams on nearby traffic (default low); "

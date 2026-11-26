@@ -109,6 +109,8 @@ route. Run inside `tmux` over SSH, so a dropped connection doesn't stop the run.
 | `--checkpoint` | `$DEEPSIGHT_CKPT` | DeepSight model folder |
 | `--glare` | 1.0 | Glare brightness, 0 (off) to 2 |
 | `--glare-size` | 1 | 2 makes the glare twice as large |
+| `--sun` | 0 (off) | Sun glare, 0 to 2. See [Sun glare](#sun-glare) |
+| `--sun-altitude`, `--sun-offset` | 8, 0 | With `--sun`: the sun's height and its angle right of the ego's heading, in degrees |
 | `--gpu` | 0 | GPU for CARLA and DeepSight |
 | `--port`, `--tm-port` | 30000, 50000 | Change these to run two jobs at once |
 | `--out` | `$GLARE_OUT` | Where run folders go |
@@ -321,6 +323,84 @@ Our scenario cars keep their headlights on the whole time. They start glaring
 once they are within 70 m. With DeepSight, the background traffic keeps
 Bench2Drive's own lighting, and `run.py` sets `--headlights scene`.
 
+## Sun glare
+
+Sun glare is off unless you pass `--sun` with a value above 0. That value is
+its level, like `--glare`:
+
+```bash
+python run.py run 94001 --driver deepsight --glare 0 --sun 1.0 --sun-altitude 8 --sun-offset 0
+```
+
+What happens in the run:
+1. At the start, the injector moves CARLA's real sun to `--sun-altitude`
+   degrees above the horizon and `--sun-offset` degrees right of the ego's
+   heading (0 = straight ahead, negative = left). CARLA then lights the whole
+   scene from there: shadows, sky, and backlit cars and people all match.
+   That makes the route a daytime one, even if its own weather is night.
+2. The sun stays fixed in the world for the run, so it drifts across the
+   image as the route turns, like the real sun. If the route's weather tries
+   to move it, the injector puts it back before the next frame.
+3. Every frame, for each front camera, it works out where the sun falls in
+   the image, from its direction alone (the sun is too far away for distance
+   to matter), and draws the look of a low sunset sun through a windscreen.
+   All of it is added as light, and the camera's tone curve then rolls the
+   brightest parts off to white, so the glare brightens what's behind it
+   rather than painting over it:
+   - the sun's disc, white. It shows only through open sky, so branches,
+     roofs and hills in front of it stay dark against it;
+   - a blow-out round it: gold, turning white where it's strongest. A
+     vehicle on the road near the sun disappears into it;
+   - a starburst of thin spikes of uneven strength, longest straight down,
+     and a warm haze that fades with the angle from the sun;
+   - the windscreen's share: a wash below the sun, a vertical streak
+     through it, and a thin veil over the whole frame;
+   - the rest of the frame goes darker, as a camera facing the sun turns
+     its exposure down.
+
+   Every layer is measured in degrees from the sun, so the look is the same
+   on every camera, and the glow still reaches into the frame when the sun
+   is just above or beside it.
+4. How much of the sun is visible scales all of it. In the frame, the
+   segmentation camera decides: the share of a 3° area round the sun that
+   is sky. Vehicles, riders and pedestrians count as sky here, so a car
+   driving in front of the sun doesn't switch the glare off; buildings,
+   trees and hills do block it, so a sun setting behind a treeline gives
+   only a glow through the trees. Outside the frame, a ray from the camera
+   towards the sun decides.
+
+The default `--sun-altitude` of 8 puts the sun just above the road ahead,
+right where leading and oncoming vehicles are. Much lower, it's usually
+behind trees, buildings or hills and glares little; check `visible` in
+`glare_log.jsonl` to see how much of it got through on your route.
+
+`--sun` scales the glare like `--glare` does: every part gets brighter, so
+the blow-out reaches further and the rest of the frame goes darker.
+`--glare-size` widens every part. How much of a car's detail survives with
+the sun 7° above it, in an offline test: 26% at `--sun 0.5`, 3% at 1, none
+at 2 or at `--sun 1 --glare-size 2`. With the sun 20° to the side, 92%
+survives at 1.
+
+`--glare` and `--sun` are separate: `--glare 0 --sun 1` is sun only, and
+`--glare 1 --sun 1` adds both (useful for a low dusk sun with headlights).
+Run folders get `_sun<level>` in their name, `run_info.json` records the
+sun's level, altitude and offset, and `glare_log.jsonl` has a `sun` entry
+for each frame: its angle from the camera's view, whether it's in the frame,
+how visible it is and its pixel.
+
+**Check the sun's direction once per CARLA install.** CARLA doesn't document
+how `sun_azimuth_angle` maps to world directions, and `sun_glare.py` assumes
+an offset of 180°. With a freshly started CARLA and nothing else running:
+
+```bash
+python check_sun.py --port 2000
+```
+
+It finds the sun in a camera at two azimuths and prints the offset it
+measured. If both lines say about 180, the glare lands on CARLA's sun. If
+they agree with each other but not with 180, put their value in
+`SUN_YAW_FROM_AZIMUTH` in `sun_glare.py`.
+
 ## Troubleshooting
 
 - **The run stops at the first step with "DeepSight needs these environment
@@ -345,6 +425,8 @@ Bench2Drive's own lighting, and `run.py` sets `--headlights scene`.
 | --- | --- |
 | `glare_qwen_agent.py` | DeepSight's agent with glare added in `tick()` |
 | `glare_injector.py`, `glare_mask_closed_loop.py` | The glare: which lamps glare, and the rendering |
+| `sun_glare.py` | Sun glare: where the sun falls in each camera, and its haze |
+| `glare_benchmark/bench2drive_scenarios/check_sun.py` | Measures how CARLA's sun azimuth maps to world directions |
 | `deepsight_input_agent.py` | DeepSight's camera rig and 10 Hz timing |
 | `glare_benchmark/bench2drive_scenarios/run.py` | Runs routes with either driver; `check`, `list`, `summary` |
 | `glare_benchmark/bench2drive_scenarios/glare_agent.py` | The NpcAgent driver that records clean frames and labels |
