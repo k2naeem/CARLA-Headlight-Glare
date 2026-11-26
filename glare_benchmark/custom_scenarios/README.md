@@ -221,4 +221,4 @@ Then add the class and its default parameters to `SCENARIOS` in
 | --- | --- | --- | --- | --- |
 | 7 | Sudden high beams on a bend | Traffic Manager picks the beams, usually low; a scenario cannot request high beams | A route where one car appears around a bend at 30–50 m with `beams=high` | Town07 rural bends (`spawn_points.py` to pick them), rural Town12 |
 | 8 | Dark-road Bench2Drive routes | Bench2Drive turns street lights on near the ego at night | Our scenarios have the switch (`street_lights="off"`); the Bench2Drive families still need it, e.g. from the agent | `StreetLightsOff` in `glare_popout.py` |
-| 10 | Sun glare at dawn or dusk | The glare code only uses headlights as light sources | A sun light source in the glare code, from the weather's sun angles; future work | — |
+| 10 | Sun glare at dawn or dusk | Done for any route: `run.py run <route> --sun 1` (see `../bench2drive_scenarios`) | A scenario timed so a hazard crosses right under the sun | `sun_glare.py`, `--sun-offset` |

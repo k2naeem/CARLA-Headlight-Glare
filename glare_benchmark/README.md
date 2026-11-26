@@ -18,8 +18,9 @@ labels; `--driver deepsight` lets DeepSight drive
 hazard at the same moment. Two scenarios are built: a pedestrian stepping out
 from behind oncoming headlights, and an oncoming car or motorcycle pulling
 out of another car's glare to overtake, in one variant onto a head-on course. `run.py` runs them like Bench2Drive's
-(`python run.py run glare_popout`). High beams on bends, unlit roads, fixed
-oncoming stacks and sun glare are still planned. See
+(`python run.py run glare_popout`). High beams on bends, unlit roads and fixed
+oncoming stacks are still planned. Sun glare is in: `run.py run <route> --sun 1`
+turns a route into a clear evening with a low sun ahead and draws its glare. See
 [its README](custom_scenarios/README.md).
 
 Everything runs on the Ubuntu GPU machine (CARLA needs Linux and an NVIDIA

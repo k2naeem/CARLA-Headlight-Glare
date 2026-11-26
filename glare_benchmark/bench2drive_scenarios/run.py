@@ -46,6 +46,7 @@ import copy
 import csv
 import datetime
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -60,6 +61,19 @@ INDEX = os.path.join(SCENARIOS, 'index.json')
 CUSTOM = os.path.join(os.path.dirname(HERE), 'custom_scenarios')
 CUSTOM_ROUTES = os.path.join(CUSTOM, 'routes')       # written by custom_scenarios/make_routes.py
 CUSTOM_MODULES = ('glare_popout.py',)                # our scenario classes
+
+# Sun glare. Used when --sun is on and no angle is given: a low sun just above
+# the road ahead, where sun-glare crashes happen in real life (the sun 5-15
+# degrees up, within about 20 degrees of the heading). Much lower and trees,
+# buildings and hills hide it on most routes.
+SUN_ALTITUDE_DEFAULT = 8.0      # degrees above the horizon
+SUN_OFFSET_DEFAULT = 0.0        # degrees right of the ego's starting heading
+# The rest of the weather with the sun on: a clear, dry evening. It replaces
+# the route's own weather for the whole route, so Bench2Drive applies it every
+# tick itself, nothing fights over the sky, and its street and car lights stay
+# off as they do in daylight.
+SUN_WEATHER = {'cloudiness': '10.0', 'precipitation': '0.0', 'precipitation_deposits': '0.0',
+               'wetness': '0.0', 'wind_intensity': '10.0', 'fog_density': '0.0'}
 
 # The Bench2Drive scenario types worth testing under oncoming glare, by family.
 # A night route whose scenario type is not listed here is not saved.
@@ -275,6 +289,41 @@ def scenario_overlay(b2d):
     return root
 
 
+def route_heading(route):
+    """World yaw, in degrees, the route sets off along: from its first
+    waypoint to the first one at least 5 m further on."""
+    points = [(float(p.get('x')), float(p.get('y'))) for p in route.iter('position')]
+    x0, y0 = points[0]
+    for x, y in points[1:]:
+        if math.hypot(x - x0, y - y0) >= 5.0:
+            return math.degrees(math.atan2(y - y0, x - x0))
+    return 0.0
+
+
+def sun_route(route_file, run_dir, altitude, offset):
+    """A copy of the route, in the run folder, whose weather is SUN_WEATHER
+    with the sun `altitude` degrees up and `offset` degrees right of where the
+    route sets off. Returns its path and, for the record, the sun's place."""
+    sys.path.insert(0, REPO)
+    from sun_glare import azimuth_for_yaw              # needs the glare env (numpy, cv2)
+    tree = ET.parse(route_file)
+    placed = []
+    for route in tree.getroot().iter('route'):
+        heading = route_heading(route)
+        azimuth = azimuth_for_yaw(heading + offset)
+        for old in route.findall('weathers'):
+            route.remove(old)
+        weathers = ET.SubElement(route, 'weathers')
+        for percent in ('0', '100'):                   # the same at both ends: it never changes
+            ET.SubElement(weathers, 'weather', dict(SUN_WEATHER, route_percentage=percent,
+                                                    sun_altitude_angle='%.2f' % altitude,
+                                                    sun_azimuth_angle='%.2f' % azimuth))
+        placed.append(dict(route=route.get('id'), heading=round(heading, 1), azimuth=round(azimuth, 1)))
+    path = os.path.join(run_dir, 'route_sun.xml')
+    tree.write(path, encoding='utf-8', xml_declaration=True)
+    return path, placed
+
+
 def leaderboard_env(args, b2d, carla, run_dir, route_file, scenario_root):
     env = dict(os.environ)
     paths = [os.path.join(carla, 'PythonAPI'), os.path.join(carla, 'PythonAPI', 'carla'),
@@ -296,8 +345,6 @@ def leaderboard_env(args, b2d, carla, run_dir, route_file, scenario_root):
         'GLARE_DEBUG_EVERY': str(args.debug_every),
         'GLARE_STRICT': '0' if args.no_strict else '1',
         'GLARE_SUN': str(args.sun),
-        'GLARE_SUN_ALTITUDE': str(args.sun_altitude),
-        'GLARE_SUN_OFFSET': str(args.sun_offset),
         'CUDA_VISIBLE_DEVICES': str(args.gpu),
     })
     if args.driver == 'deepsight':
@@ -313,7 +360,11 @@ def run_one(args, b2d, carla, scenario, out_root):
     run_dir = os.path.join(out_root, '%s_glare%g%s%s_%s%s_%s' % (scenario['name'], args.glare, size, sun,
                                                                  args.headlights, driver, stamp))
     os.makedirs(run_dir)
-    route_file = scenario['file']
+    route_file, placed = scenario['file'], []
+    if args.sun > 0:
+        route_file, placed = sun_route(route_file, run_dir, args.sun_altitude, args.sun_offset)
+        print('sun: %.1f deg up, %.1f deg right of the start heading (%s)'
+              % (args.sun_altitude, args.sun_offset, route_file), flush=True)
     overlay = scenario_overlay(b2d) if scenario.get('custom') else None
     scenario_root = overlay or os.path.join(b2d, 'scenario_runner')
     cmd = [sys.executable, os.path.join('leaderboard', 'leaderboard', 'leaderboard_evaluator.py'),
@@ -339,8 +390,8 @@ def run_one(args, b2d, carla, scenario, out_root):
             if overlay:
                 shutil.rmtree(overlay, ignore_errors=True)
     with open(os.path.join(run_dir, 'run_info.json'), 'w', encoding='utf-8') as fh:
-        sun = (dict(sun_level=args.sun, sun_altitude=args.sun_altitude, sun_offset=args.sun_offset)
-               if args.sun > 0 else {})
+        sun = (dict(sun_level=args.sun, sun_altitude=args.sun_altitude, sun_offset=args.sun_offset,
+                    sun_placed=placed) if args.sun > 0 else {})
         json.dump(dict(scenario, glare_level=args.glare, glare_size=args.glare_size, **sun,
                        headlights=args.headlights, driver=args.driver, started=started,
                        finished=datetime.datetime.now().isoformat(timespec='seconds'),
@@ -505,11 +556,12 @@ def main():
     r.add_argument('--sun', type=float, default=0.0,
                    help='sun glare level, 0 to 2 (default 0 = off). Above 0 it places the sun '
                         'and draws its glare; it works with --glare on or at 0')
-    r.add_argument('--sun-altitude', type=float, default=8.0,
-                   help='with --sun: degrees above the horizon (default 8: a low sun just above the road ahead)')
-    r.add_argument('--sun-offset', type=float, default=0.0,
+    r.add_argument('--sun-altitude', type=float, default=SUN_ALTITUDE_DEFAULT,
+                   help='with --sun: degrees above the horizon (default %g: a low sun just above '
+                        'the road ahead)' % SUN_ALTITUDE_DEFAULT)
+    r.add_argument('--sun-offset', type=float, default=SUN_OFFSET_DEFAULT,
                    help="with --sun: degrees right of the ego's starting heading "
-                        '(default 0 = straight ahead; negative = left)')
+                        '(default %g = straight ahead; negative = left)' % SUN_OFFSET_DEFAULT)
     r.add_argument('--out', help='output folder (default $GLARE_OUT or ~/glare_runs)')
     r.add_argument('--headlights', choices=['low', 'high', 'scene'], default='low',
                    help="force low or high beams on nearby traffic (default low); "

@@ -30,11 +30,11 @@ frames reach the agent unmodified. GLARE_STRICT=1 stops the run if a frame
 would reach the agent without glare, instead of only logging it.
 
 Sun glare (sun_glare.py) is off unless GLARE_SUN is above 0; that value is its
-severity. When it is on, the injector places CARLA's sun GLARE_SUN_ALTITUDE
-degrees above the horizon (default 8, a low sun) and GLARE_SUN_OFFSET
-degrees to the right of the ego's heading at the start (default 0, straight
-ahead), keeps it there for the run, and draws its glare wherever it falls in each camera. It
-works with headlight glare on or off.
+severity. The sun itself is placed by the route's weather (run.py writes a
+daytime copy of the route with the sun in it), so CARLA and Bench2Drive light
+the scene steadily from it. The injector only reads where the sun is and
+draws its glare wherever it falls in each camera; it never changes the
+weather. It works with headlight glare on or off.
 """
 import json
 import logging
@@ -52,7 +52,7 @@ from glare_mask_closed_loop import (
     geometry_glare_mask, glare, _build_star_variants, _CANON_STAR_SIZE,
 )
 from sun_glare import (
-    azimuth_for_yaw, sky_fraction, sky_test_radius_px, sun_direction, sun_glare, sun_in_camera,
+    sky_fraction, sky_test_radius_px, sun_direction, sun_glare, sun_in_camera,
 )
 
 logger = logging.getLogger(__name__)
@@ -139,9 +139,8 @@ class GlareInjector:
                     halo, starburst, veil) twice as large, 1 = the tuned look
     strict          if a frame's seg/depth never arrives, raise instead of
                     passing the frame through without glare
-    sun             sun glare severity; 0 = off (the default)
-    sun_altitude    degrees above the horizon to place the sun at
-    sun_offset      degrees right of the ego's starting heading to place it at
+    sun             sun glare severity; 0 = off (the default). The sun is
+                    wherever the world's weather puts it.
 
     Every apply() call is logged in self.log, with the fields the run record
     needs: frame, camera, severity, glaring headlights, gate verdicts, the sun
@@ -153,7 +152,7 @@ class GlareInjector:
                  severity=1.0, size=1.0, depth_downscale=4, max_distance=70.0,
                  min_detected_px=150, intensity=3.5, veil_strength=0.22,
                  frame_timeout_s=2.0, strict=False,
-                 sun=0.0, sun_altitude=8.0, sun_offset=0.0):
+                 sun=0.0):
         self.world = world
         self.hero = hero
         self.severity = float(severity)
@@ -203,49 +202,25 @@ class GlareInjector:
         if self.active:
             _build_star_variants(_CANON_STAR_SIZE)
 
-        self._sun_angles = None      # (altitude, azimuth) the sun is held at
         self._sun_frame = None
         self._sun_dir = None
         self._sun_clear = None       # ray test for a sun outside the frame, once per frame
         if self.sun > 0.0:
-            self._place_sun(float(sun_altitude), float(sun_offset))
+            weather = world.get_weather()
+            logger.info("[GLARE] sun at altitude %.1f, azimuth %.1f (from the route's weather)",
+                        weather.sun_altitude_angle, weather.sun_azimuth_angle)
 
         logger.info("[GLARE] injector ready: severity %.2f, sun %.2f on %s",
                     self.severity, self.sun, ", ".join(self.cameras) or "no cameras")
 
     # --- the sun -----------------------------------------------------------
 
-    def _place_sun(self, altitude, offset):
-        """Put CARLA's sun `offset` degrees right of the ego's heading, `altitude` up.
-
-        The heading is read once, now, so the sun stays fixed in the world and
-        moves across the image as the route turns, like the real sun.
-        """
-        yaw = self.hero.get_transform().rotation.yaw + offset
-        self._sun_angles = (altitude, azimuth_for_yaw(yaw))
-        self._hold_sun()
-        logger.info("[GLARE] sun placed at altitude %.1f, azimuth %.1f (world yaw %.1f)",
-                    altitude, self._sun_angles[1], yaw % 360.0)
-
-    def _hold_sun(self):
-        """Set the sun back if anything else (the route's weather) moved it.
-
-        Called before every frame's glare, i.e. before the next world tick
-        renders, so the frames are always rendered with our sun.
-        """
-        weather = self.world.get_weather()
-        altitude, azimuth = self._sun_angles
-        if (abs(weather.sun_altitude_angle - altitude) > 0.1
-                or abs((weather.sun_azimuth_angle - azimuth + 180.0) % 360.0 - 180.0) > 0.1):
-            weather.sun_altitude_angle = altitude
-            weather.sun_azimuth_angle = azimuth
-            self.world.set_weather(weather)
-
     def _sun_state(self, frame):
-        """The sun's world direction for this frame, read once and shared by all cameras."""
+        """The sun's world direction for this frame, read once from the weather
+        and shared by all cameras. Read, never set: the route's weather owns it."""
         if self._sun_frame != frame:
-            self._hold_sun()
-            self._sun_dir = sun_direction(*self._sun_angles)
+            weather = self.world.get_weather()
+            self._sun_dir = sun_direction(weather.sun_altitude_angle, weather.sun_azimuth_angle)
             self._sun_frame = frame
             self._sun_clear = None
         return self._sun_dir
@@ -585,12 +560,9 @@ class GlareMixin:
             size = float(os.environ.get('GLARE_SIZE', '1.0'))
             strict = os.environ.get('GLARE_STRICT', '0').lower() in ('1', 'true', 'yes')
             sun = float(os.environ.get('GLARE_SUN', '0'))
-            sun_altitude = float(os.environ.get('GLARE_SUN_ALTITUDE', '8'))
-            sun_offset = float(os.environ.get('GLARE_SUN_OFFSET', '0'))
             injector = GlareInjector(CarlaDataProvider.get_world(), hero, self.sensors(),
                                      cameras=self.glare_cameras, severity=severity,
-                                     size=size, strict=strict, sun=sun,
-                                     sun_altitude=sun_altitude, sun_offset=sun_offset)
+                                     size=size, strict=strict, sun=sun)
             self._glare = injector
         return injector
 

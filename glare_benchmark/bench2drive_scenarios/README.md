@@ -9,6 +9,7 @@ loaded); `--driver deepsight` lets DeepSight drive.
 | --- | --- |
 | `run.py` | Everything: `extract`, `list`, `check`, `run`, `summary` |
 | `glare_agent.py` | The leaderboard agent: NpcAgent drives, the cameras record with glare |
+| `check_sun.py` | Checks where CARLA puts the sun, for sun glare (once per CARLA install) |
 | `scenarios/` | Made by `run.py extract`: one route file per scenario, by family (kept out of git) |
 
 ## Setup on the Ubuntu machine (once)
@@ -50,7 +51,8 @@ python run.py run overtaking --glare 1.0
 
 The target is a family, `all`, or route ids like `3410` or `3410,3436`
 (`python run.py list` shows them). Options: `--out` (default `$GLARE_OUT`),
-`--glare` (0 to 2), `--headlights`, `--gpu`, `--port`, `--no-strict`.
+`--glare` (0 to 2), `--headlights`, `--sun` (0 to 2, see below), `--gpu`,
+`--port`, `--no-strict`.
 
 **Debug view.** Every 10 steps (`--debug-every`, 0 = off) each run saves
 `debug/step_<step>.jpg`: the front frame with each lit car drawn where the
@@ -114,6 +116,41 @@ overtake, so on blocked-lane routes it waits until the route times out. It
 still sees the oncoming traffic while it waits.
 
 Run inside `tmux` over SSH so a dropped connection does not stop a route.
+
+## Sun glare
+
+`--sun` adds a low sun's glare, on its own or with headlight glare. Without
+it, nothing changes: night routes stay dark.
+
+```bash
+python run.py run 94001 --glare 0 --sun 1
+```
+
+- **The route becomes a clear evening.** `run.py` writes `route_sun.xml` into
+  the run folder: a copy of the route whose weather is clear and dry, with
+  the sun placed relative to where the route sets off. Bench2Drive applies
+  that weather itself, the same along the whole route, so the sun stays
+  fixed in the world and the lighting is steady: shadows match it, and its
+  street and car lights stay off as in daylight.
+- **Where the sun is.** With no angle given, it uses the defaults at the top
+  of `run.py`: `SUN_ALTITUDE_DEFAULT = 8` degrees up and
+  `SUN_OFFSET_DEFAULT = 0` degrees right of the starting heading, a low sun
+  just above the road ahead, where sun-glare crashes happen in real life.
+  `--sun-altitude` and `--sun-offset` (negative = left) override them.
+- **What it looks like.** A white sun cut by trees and roofs in front of it,
+  a gold blow-out round it that washes out vehicles near the sun, thin
+  uneven spikes, haze and a windscreen streak, and a darker rest of the
+  frame. `--sun` sets how strong (0.5 mild, 1 the tuned look, 2 harsh) and
+  `--glare-size` how wide. Trees, buildings and hills hide the sun; vehicles
+  and people in front of it don't switch it off.
+- **Records.** Run folders get `_sun<level>` in their name; `run_info.json`
+  has the sun's settings and the azimuth used; `glare_log.jsonl` has a
+  `sun` entry per frame, including how `visible` it was.
+
+Once per CARLA install, check the sun lands where the glare is drawn: start
+CARLA on its own (port 2000, nothing else running) and run
+`python check_sun.py`. Details are in the
+[guide](../../DEEPSIGHT_GLARE_SCENARIOS.md#sun-glare).
 
 ## Our pop-out-from-glare scenarios
 

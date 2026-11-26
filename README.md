@@ -226,10 +226,11 @@ diffraction model and wavelength scaling are principled, but nothing here has
 been fitted against captures from a real lens and sensor. Absolute intensities
 and the dispersion profile are plausible, not measured.
 
-**Headlights only.** Discrete point sources whose 3D positions are recoverable
-from bounding-box geometry. Sun glare is a single source with different optics
-and no occlusion structure; fog and airborne dust are volumetric scattering, a
-different model entirely. Neither is covered.
+**Headlights and the sun.** Headlights are discrete point sources whose 3D
+positions are recoverable from bounding-box geometry. The sun is handled
+separately (`sun_glare.py`): one source at infinity, placed with CARLA's own
+weather and drawn by its angle from each pixel. Fog and airborne dust are
+volumetric scattering, a different model entirely, and are not covered.
 
 **Semantic tags are version-dependent.** `VEHICLE_TAG = 14` and the
 pedestrian/rider/bicycle constants assume the Cityscapes-aligned CARLA palette

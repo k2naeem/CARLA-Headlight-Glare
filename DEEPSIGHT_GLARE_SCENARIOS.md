@@ -333,14 +333,19 @@ python run.py run 94001 --driver deepsight --glare 0 --sun 1.0 --sun-altitude 8 
 ```
 
 What happens in the run:
-1. At the start, the injector moves CARLA's real sun to `--sun-altitude`
-   degrees above the horizon and `--sun-offset` degrees right of the ego's
-   heading (0 = straight ahead, negative = left). CARLA then lights the whole
-   scene from there: shadows, sky, and backlit cars and people all match.
-   That makes the route a daytime one, even if its own weather is night.
-2. The sun stays fixed in the world for the run, so it drifts across the
-   image as the route turns, like the real sun. If the route's weather tries
-   to move it, the injector puts it back before the next frame.
+1. Before the run, `run.py` writes `route_sun.xml` into the run folder: a
+   copy of the route whose weather is a clear, dry evening with the sun
+   `--sun-altitude` degrees up and `--sun-offset` degrees right of the
+   direction the route sets off in (0 = straight ahead, negative = left).
+   With no angle given it uses `SUN_ALTITUDE_DEFAULT` (8) and
+   `SUN_OFFSET_DEFAULT` (0) from the top of `run.py`: a low sun just above
+   the road ahead, where sun-glare crashes happen in real life. Night routes
+   become daytime ones.
+2. Bench2Drive applies that weather itself, the same at every point of the
+   route, so the sun stays fixed in the world and drifts across the image as
+   the route turns, like the real sun. Shadows, sky and backlit cars all
+   match it, and its street and car lights stay off as in daylight. The
+   injector never touches the weather; it only reads where the sun is.
 3. Every frame, for each front camera, it works out where the sun falls in
    the image, from its direction alone (the sun is too far away for distance
    to matter), and draws the look of a low sunset sun through a windscreen.
@@ -384,7 +389,8 @@ survives at 1.
 `--glare` and `--sun` are separate: `--glare 0 --sun 1` is sun only, and
 `--glare 1 --sun 1` adds both (useful for a low dusk sun with headlights).
 Run folders get `_sun<level>` in their name, `run_info.json` records the
-sun's level, altitude and offset, and `glare_log.jsonl` has a `sun` entry
+sun's level, altitude and offset (and the heading and azimuth it worked out
+for each route), and `glare_log.jsonl` has a `sun` entry
 for each frame: its angle from the camera's view, whether it's in the frame,
 how visible it is and its pixel.
 
