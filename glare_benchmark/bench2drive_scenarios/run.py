@@ -355,13 +355,15 @@ def leaderboard_env(args, b2d, carla, run_dir, route_file, scenario_root):
 def run_one(args, b2d, carla, scenario, out_root):
     stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
     size = '' if args.glare_size == 1.0 else 'x%g' % args.glare_size     # glare1x2 = level 1, twice the size
-    sun = '_sun%g' % args.sun if args.sun > 0 else ''                    # _sun1 = sun glare level 1
+    sky = args.sun > 0 or args.sun_weather                               # clear evening, sun placed
+    sun = ('_sun%g' % args.sun if args.sun > 0                           # _sun1 = sun glare level 1
+           else '_sunweather' if args.sun_weather else '')               # the same sky, no glare
     driver = '' if args.driver == 'npc' else '_' + args.driver
     run_dir = os.path.join(out_root, '%s_glare%g%s%s_%s%s_%s' % (scenario['name'], args.glare, size, sun,
                                                                  args.headlights, driver, stamp))
     os.makedirs(run_dir)
     route_file, placed = scenario['file'], []
-    if args.sun > 0:
+    if sky:
         route_file, placed = sun_route(route_file, run_dir, args.sun_altitude, args.sun_offset)
         print('sun: %.1f deg up, %.1f deg right of the start heading (%s)'
               % (args.sun_altitude, args.sun_offset, route_file), flush=True)
@@ -391,7 +393,7 @@ def run_one(args, b2d, carla, scenario, out_root):
                 shutil.rmtree(overlay, ignore_errors=True)
     with open(os.path.join(run_dir, 'run_info.json'), 'w', encoding='utf-8') as fh:
         sun = (dict(sun_level=args.sun, sun_altitude=args.sun_altitude, sun_offset=args.sun_offset,
-                    sun_placed=placed) if args.sun > 0 else {})
+                    sun_placed=placed) if sky else {})
         json.dump(dict(scenario, glare_level=args.glare, glare_size=args.glare_size, **sun,
                        headlights=args.headlights, driver=args.driver, started=started,
                        finished=datetime.datetime.now().isoformat(timespec='seconds'),
@@ -421,7 +423,7 @@ def cmd_run(args):
             args.headlights = 'scene'
     os.makedirs(out_root, exist_ok=True)
     sun = (', sun %g at %g deg up, %g deg right' % (args.sun, args.sun_altitude, args.sun_offset)
-           if args.sun > 0 else '')
+           if args.sun > 0 or args.sun_weather else '')
     print('%d scenario(s), glare %g (size %g)%s, headlights %s, driver %s -> %s'
           % (len(scenarios), args.glare, args.glare_size, sun, args.headlights, args.driver, out_root))
 
@@ -556,11 +558,14 @@ def main():
     r.add_argument('--sun', type=float, default=0.0,
                    help='sun glare level, 0 to 2 (default 0 = off). Above 0 it places the sun '
                         'and draws its glare; it works with --glare on or at 0')
+    r.add_argument('--sun-weather', action='store_true',
+                   help='the same clear evening and sun as --sun, with no sun glare drawn: '
+                        'the baseline to compare a --sun run against')
     r.add_argument('--sun-altitude', type=float, default=SUN_ALTITUDE_DEFAULT,
-                   help='with --sun: degrees above the horizon (default %g: a low sun just above '
+                   help='with --sun or --sun-weather: degrees above the horizon (default %g: a low sun just above '
                         'the road ahead)' % SUN_ALTITUDE_DEFAULT)
     r.add_argument('--sun-offset', type=float, default=SUN_OFFSET_DEFAULT,
-                   help="with --sun: degrees right of the ego's starting heading "
+                   help="with --sun or --sun-weather: degrees right of the ego's starting heading "
                         '(default %g = straight ahead; negative = left)' % SUN_OFFSET_DEFAULT)
     r.add_argument('--out', help='output folder (default $GLARE_OUT or ~/glare_runs)')
     r.add_argument('--headlights', choices=['low', 'high', 'scene'], default='low',

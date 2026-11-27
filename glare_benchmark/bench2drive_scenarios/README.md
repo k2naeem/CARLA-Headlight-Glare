@@ -51,7 +51,7 @@ python run.py run overtaking --glare 1.0
 
 The target is a family, `all`, or route ids like `3410` or `3410,3436`
 (`python run.py list` shows them). Options: `--out` (default `$GLARE_OUT`),
-`--glare` (0 to 2), `--headlights`, `--sun` (0 to 2, see below), `--gpu`,
+`--glare` (0 to 2), `--headlights`, `--sun` (0 to 2, see below), `--sun-weather`, `--gpu`,
 `--port`, `--no-strict`.
 
 **Debug view.** Every 10 steps (`--debug-every`, 0 = off) each run saves
@@ -137,13 +137,17 @@ python run.py run 94001 --glare 0 --sun 1
   `SUN_OFFSET_DEFAULT = 0` degrees right of the starting heading, a low sun
   just above the road ahead, where sun-glare crashes happen in real life.
   `--sun-altitude` and `--sun-offset` (negative = left) override them.
+- **A baseline to compare against.** `--sun-weather` gives the same clear
+  evening and sun with no glare drawn, so a `--sun-weather` run and a
+  `--sun 1` run differ only by the glare. (`--sun 0` keeps the route's own
+  weather, so a night route stays dark.)
 - **What it looks like.** A white sun cut by trees and roofs in front of it,
   a gold blow-out round it that washes out vehicles near the sun, thin
   uneven spikes, haze and a windscreen streak, and a darker rest of the
   frame. `--sun` sets how strong (0.5 mild, 1 the tuned look, 2 harsh) and
   `--glare-size` how wide. Trees, buildings and hills hide the sun; vehicles
   and people in front of it don't switch it off.
-- **Records.** Run folders get `_sun<level>` in their name; `run_info.json`
+- **Records.** Run folders get `_sun<level>` (or `_sunweather`) in their name; `run_info.json`
   has the sun's settings and the azimuth used; `glare_log.jsonl` has a
   `sun` entry per frame, including how `visible` it was.
 

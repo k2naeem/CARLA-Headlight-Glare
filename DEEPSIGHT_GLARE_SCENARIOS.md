@@ -110,7 +110,8 @@ route. Run inside `tmux` over SSH, so a dropped connection doesn't stop the run.
 | `--glare` | 1.0 | Glare brightness, 0 (off) to 2 |
 | `--glare-size` | 1 | 2 makes the glare twice as large |
 | `--sun` | 0 (off) | Sun glare, 0 to 2. See [Sun glare](#sun-glare) |
-| `--sun-altitude`, `--sun-offset` | 8, 0 | With `--sun`: the sun's height and its angle right of the ego's heading, in degrees |
+| `--sun-weather` | off | The same clear evening and sun as `--sun`, with no glare: the baseline for a `--sun` run |
+| `--sun-altitude`, `--sun-offset` | 8, 0 | With `--sun` or `--sun-weather`: the sun's height and its angle right of the ego's heading, in degrees |
 | `--gpu` | 0 | GPU for CARLA and DeepSight |
 | `--port`, `--tm-port` | 30000, 50000 | Change these to run two jobs at once |
 | `--out` | `$GLARE_OUT` | Where run folders go |
@@ -388,6 +389,21 @@ survives at 1.
 
 `--glare` and `--sun` are separate: `--glare 0 --sun 1` is sun only, and
 `--glare 1 --sun 1` adds both (useful for a low dusk sun with headlights).
+
+To compare driving with and without sun glare, run the baseline with
+`--sun-weather` instead of `--sun`. It writes the same `route_sun.xml`, so the
+weather and the sun's place match, and draws no glare (folder `_sunweather`).
+`--sun 0` is not a baseline: it leaves the route's own weather, so night
+routes stay dark.
+
+```bash
+python run.py run 94001 --driver deepsight --glare 0 --sun-weather
+```
+
+```bash
+python run.py run 94001 --driver deepsight --glare 0 --sun 1
+```
+
 Run folders get `_sun<level>` in their name, `run_info.json` records the
 sun's level, altitude and offset (and the heading and azimuth it worked out
 for each route), and `glare_log.jsonl` has a `sun` entry
