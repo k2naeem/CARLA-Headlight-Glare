@@ -179,3 +179,38 @@ rsync -avm --include='*/' --include='compare_CAM_FRONT.mp4' --include='summary.c
 `--driver deepsight --checkpoint <model folder>` lets DeepSight drive on the
 glared cameras (`glare_qwen_agent.py` at the repo root). Step-by-step guide:
 [DEEPSIGHT_GLARE_SCENARIOS.md](../../DEEPSIGHT_GLARE_SCENARIOS.md).
+
+## A baseline over repeated runs
+
+DeepSight drives a little differently each time, so one run per condition can
+mislead. `--repeat N` runs each route N times, each in its own folder
+(`..._rep01_<date-time>`, `..._rep02_...`). For each scenario, run the glare
+condition and its no-glare baseline 10 times each:
+
+```bash
+python run.py run 94001 --driver deepsight --glare 0   --repeat 10   # pedestrian, no glare
+python run.py run 94001 --driver deepsight --glare 1 --glare-size 2 --repeat 10
+python run.py run 98001 --driver deepsight --glare 0   --repeat 10   # motorcycle
+python run.py run 98001 --driver deepsight --glare 1 --glare-size 2 --repeat 10
+python run.py run 94001 --driver deepsight --glare 0 --sun-weather --repeat 10   # sun: same sky, no glare
+python run.py run 94001 --driver deepsight --glare 0 --sun 1 --repeat 10
+```
+
+Then gather them with `pull_run.py` and summarize:
+
+```bash
+python pull_run.py ~/glare_runs/*_rep*
+python baseline.py ~/glare_pulls/*_rep* --out ~/glare_baseline
+```
+
+Each route and lighting is its own scenario with its own baseline: night runs
+(headlight glare) against night at glare 0, day runs (sun glare) against the
+same evening sky with no glare (`--sun-weather`), so the two kinds of glare are
+never compared with each other's baseline. `baseline.py` lines every run up on its hazard moment (the pedestrian starts to
+walk, or the car swings out to overtake). For each condition it gives the mean,
+standard deviation, minimum and maximum of the driving score, route completion,
+collisions, speed then, time to first brake, lowest speed and time to stop. It
+also plots each condition's speed curve with a band of one standard deviation.
+It then ranks the no-glare runs by how close they drove to the glare runs. A
+run is *glare-like* when its speed curve is nearer the glare runs' mean than
+the other no-glare runs' mean. Its docstring lists every output file.

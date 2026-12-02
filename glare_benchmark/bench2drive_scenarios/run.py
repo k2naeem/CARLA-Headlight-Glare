@@ -9,6 +9,7 @@ One script for everything. Run it from the conda env that has the CARLA
     python run.py run overtaking --glare 1.0   # run a family, one route at a time
     python run.py run 3410 --glare 1.0         # or one route (or 3410,3436, or all)
     python run.py summary ~/glare_runs         # glare report for every run in a folder
+    python run.py run 94001 --glare 0 --repeat 10 --driver deepsight   # 10 runs, for baseline.py
 
 DeepSight drives instead of NpcAgent with --driver deepsight:
 
@@ -352,8 +353,10 @@ def leaderboard_env(args, b2d, carla, run_dir, route_file, scenario_root):
     return env
 
 
-def run_one(args, b2d, carla, scenario, out_root):
+def run_one(args, b2d, carla, scenario, out_root, rep=1):
     stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
+    if args.repeat > 1:
+        stamp = 'rep%02d_%s' % (rep, stamp)                              # rep03 = the third of --repeat runs
     size = '' if args.glare_size == 1.0 else 'x%g' % args.glare_size     # glare1x2 = level 1, twice the size
     sky = args.sun > 0 or args.sun_weather                               # clear evening, sun placed
     sun = ('_sun%g' % args.sun if args.sun > 0                           # _sun1 = sun glare level 1
@@ -395,7 +398,7 @@ def run_one(args, b2d, carla, scenario, out_root):
         sun = (dict(sun_level=args.sun, sun_altitude=args.sun_altitude, sun_offset=args.sun_offset,
                     sun_placed=placed) if sky else {})
         json.dump(dict(scenario, glare_level=args.glare, glare_size=args.glare_size, **sun,
-                       headlights=args.headlights, driver=args.driver, started=started,
+                       headlights=args.headlights, driver=args.driver, repeat=rep, started=started,
                        finished=datetime.datetime.now().isoformat(timespec='seconds'),
                        exit_status=status), fh, indent=1)
 
@@ -424,10 +427,11 @@ def cmd_run(args):
     os.makedirs(out_root, exist_ok=True)
     sun = (', sun %g at %g deg up, %g deg right' % (args.sun, args.sun_altitude, args.sun_offset)
            if args.sun > 0 or args.sun_weather else '')
-    print('%d scenario(s), glare %g (size %g)%s, headlights %s, driver %s -> %s'
-          % (len(scenarios), args.glare, args.glare_size, sun, args.headlights, args.driver, out_root))
+    print('%d scenario(s) x %d run(s), glare %g (size %g)%s, headlights %s, driver %s -> %s'
+          % (len(scenarios), args.repeat, args.glare, args.glare_size, sun, args.headlights, args.driver, out_root))
 
-    failed = [s['name'] for s in scenarios if run_one(args, b2d, carla, s, out_root) != 0]
+    failed = ['%s (run %d)' % (s['name'], rep) for s in scenarios for rep in range(1, args.repeat + 1)
+              if run_one(args, b2d, carla, s, out_root, rep) != 0]
     print()
     summarize(out_root)
     if failed:
@@ -567,6 +571,9 @@ def main():
     r.add_argument('--sun-offset', type=float, default=SUN_OFFSET_DEFAULT,
                    help="with --sun or --sun-weather: degrees right of the ego's starting heading "
                         '(default %g = straight ahead; negative = left)' % SUN_OFFSET_DEFAULT)
+    r.add_argument('--repeat', type=int, default=1,
+                   help='run each route this many times, each in its own folder, for a baseline '
+                        '(DeepSight drives a little differently each time; see baseline.py)')
     r.add_argument('--out', help='output folder (default $GLARE_OUT or ~/glare_runs)')
     r.add_argument('--headlights', choices=['low', 'high', 'scene'], default='low',
                    help="force low or high beams on nearby traffic (default low); "
