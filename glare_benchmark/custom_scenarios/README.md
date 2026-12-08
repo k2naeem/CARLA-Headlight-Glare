@@ -194,6 +194,38 @@ enough, so those runs usually end in a collision too. This is expected: for
 now the runs are about the images. Brakes and
 collisions mean something once DeepSight drives (`--driver deepsight`).
 
+## Crosswalk during a left turn (catalogue topic T01)
+
+`GlareTurnCrosswalk`: the ego turns left at a junction and a pedestrian
+crosses the road it turns into, on the crosswalk. A lit car waits just
+behind that crosswalk in the road's inbound lane, facing the ego, so as the
+ego comes out of the turn the pedestrian walks out right in front of its
+headlamps (`side="far"`; `near` starts from the ego's kerb). The pedestrian
+sets off when the ego is `release_dist` (18 m) away and logs
+`crosswalk_walk`. The pedestrian's model is fixed in the route
+(`walker.pedestrian.0001`), so every run looks the same.
+
+```bash
+python make_turn_routes.py
+```
+
+It finds left turns from the leftmost lane onto a two-way road with a
+crosswalk at its mouth, up to three junctions per town, and writes two
+variants per junction: `TurnCrosswalkDark` (99001+, street lights off) and
+`TurnCrosswalkLit` (99501+). By day (`run.py --sun`, or the catalogue's day
+conditions) the sun goes along the road turned into, behind the crosswalk:
+the index's `sun_offset` says where.
+
+This scenario has not been run yet: watch the first NPC runs for where the
+pedestrian and the waiting car end up before keeping any.
+
+## Keeping the good ones
+
+Routes written by `make_routes.py` and `make_turn_routes.py` are drafts:
+regenerating them can move them. Save the ones you like with
+`../catalogue/catalogue.py keep <id>`, which copies them for good with their
+conditions and seed. See [the catalogue](../catalogue/README.md).
+
 ## How it plugs into Bench2Drive
 
 The leaderboard loads scenario classes from every

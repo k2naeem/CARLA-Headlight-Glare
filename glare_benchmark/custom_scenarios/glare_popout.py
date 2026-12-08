@@ -37,15 +37,24 @@ GlareOncomingOvertake
     headlamp, narrow, easily lost beside the lead's lamps), with its lights on
     or off.
 
+GlareTurnCrosswalk
+    Topic T01 of the catalogue: the ego turns left at a junction and a
+    pedestrian crosses the road it turns into, on the crosswalk. A lit car
+    waits just behind that crosswalk in the road's inbound lane, facing the
+    ego, so as the ego comes out of the turn the pedestrian walks out right in
+    front of its headlamps. By day (run.py --sun) the sun is placed along the
+    road the ego turns into, so the same crossing is under the sun.
+    custom_scenarios/make_turn_routes.py finds the junctions.
+
 The oncoming cars drive a fixed plan with their own headlights on (low or
 high beams), so they glare under any --headlights mode, and the role name
-'scenario no lights' keeps Bench2Drive's lights behaviour from switching them
+'scenario no lights' keeps the leaderboard's lights behaviour from switching them
 off. With street_lights="off" the street lights along the stretch stay off
-(Bench2Drive switches them on near the ego at night), so the road is lit only
+(the leaderboard switches them on near the ego at night), so the road is lit only
 by headlights. With glare 0 the same run is the clean baseline: any change in
 the ego's behaviour is the glare's doing.
 
-Every parameter can be set in the route file, as Bench2Drive's scenarios do
+Every parameter can be set in the route file, as CARLA's leaderboard 2.0 scenarios do
 (<release_dist value="20"/>); custom_scenarios/make_routes.py writes route
 files with all of them. Each timing moment (pop-out start, in the ego's lane,
 overtake swing and return) is appended to $GLARE_OUTPUT/scenario_events.jsonl
@@ -73,6 +82,7 @@ from srunner.scenariomanager.scenarioatomics.atomic_behaviors import (ActorDestr
                                                                       MovePedestrianWithEgo)
 from srunner.scenariomanager.scenarioatomics.atomic_criteria import CollisionTest
 from srunner.scenariomanager.scenarioatomics.atomic_trigger_conditions import (DriveDistance,
+                                                                               InTriggerDistanceToLocation,
                                                                                InTriggerDistanceToVehicle)
 from srunner.scenarios.basic_scenario import BasicScenario
 from srunner.tools.background_manager import ChangeOppositeBehavior, ChangeRoadBehavior, LeaveSpaceInFront
@@ -82,7 +92,7 @@ BEAMS = {
     'high': (carla.VehicleLightState.Position | carla.VehicleLightState.LowBeam
              | carla.VehicleLightState.HighBeam),
 }
-# Bench2Drive's RouteLightsBehavior switches the lights of 'scenario' cars on
+# RouteLightsBehavior (CARLA's scenario_runner, MIT) switches the lights of 'scenario' cars on
 # and off by distance; it leaves this role alone, so the cars keep our lights.
 ROLE = 'scenario no lights'
 # The same, marking the vehicle the glare agent labels (hazard_glare.jsonl).
@@ -245,7 +255,7 @@ class TimedOncomingCar(OncomingCar):
 class StreetLightsOff(AtomicBehavior):
     """Keeps the street lights near `location` off. Never finishes on its own.
 
-    Bench2Drive's RouteLightsBehavior switches on, every tick, the street
+    RouteLightsBehavior (CARLA's scenario_runner, MIT) switches on, every tick, the street
     lights near the ego at night. It ticks before the scenarios do, so
     switching them off again every tick wins for the frame that gets rendered.
     """
@@ -347,7 +357,7 @@ class PlaceBehindCar(AtomicBehavior):
     """Puts the hidden adversary just behind `car`, facing across the ego's lane, then succeeds.
 
     `place(car_location)` gives the transform. Physics comes back on once the
-    adversary is there, as Bench2Drive's ActorTransformSetter does.
+    adversary is there, as ActorTransformSetter in CARLA's scenario_runner (MIT) does.
     """
 
     def __init__(self, actor, car, place, name='PlaceBehindCar'):
@@ -562,7 +572,7 @@ class GlarePedestrianPopOut(_GlareScenario):
                        where its inner lamp lines up with the adversary at line_up)
         line_up        how far across the adversary is when the second car's inner lamp
                        lines up with them, 0-1 (0.25; lower brings the car closer behind them)
-        street_lights  'on' (Bench2Drive's) or 'off' along the stretch (on)
+        street_lights  'on' (the leaderboard's default) or 'off' along the stretch (on)
         beams          the car's 'low' or 'high' beams (low)
     """
 
@@ -618,7 +628,8 @@ class GlarePedestrianPopOut(_GlareScenario):
         if adversary is None:
             raise ValueError('could not spawn the %s at %s' % (self._kind, first.location))
         if self._kind == 'walker':
-            # Bench2Drive's fix for walkers on large maps (DynamicObjectCrossing):
+            # CARLA scenario_runner's fix for walkers on large maps (MIT;
+            # DynamicObjectCrossing._replace_walker):
             # respawn it under the ego and keep it there until it appears.
             type_id = adversary.type_id
             adversary.destroy()
@@ -741,7 +752,7 @@ class GlareOncomingOvertake(_GlareScenario):
         pull_back     'lead': once past the lead; 'ego': only once past the ego, head-on (lead)
         follower      the overtaker: 'car' or 'motorcycle' (car)
         follower_lights  the overtaker's headlights, 'on' or 'off' (on); off, it does not glare
-        street_lights 'on' (Bench2Drive's) or 'off' along the stretch (on)
+        street_lights 'on' (the leaderboard's default) or 'off' along the stretch (on)
         beams         the lit cars' 'low' or 'high' beams (low)
 
     The overtaker has HAZARD_ROLE, so the glare agent labels how hidden it is.
@@ -802,3 +813,203 @@ class GlareOncomingOvertake(_GlareScenario):
         root.add_child(ActorDestroy(self._lead))
         root.add_child(ActorDestroy(self._overtaker))
         return root
+
+
+class HoldStill(AtomicBehavior):
+    """Keeps a waiting car still, brakes on and headlights on. Never finishes on its own."""
+
+    def __init__(self, actor, lights, name='HoldStill'):
+        super().__init__(name, actor)
+        self._lights = lights
+
+    def update(self):
+        self._actor.set_light_state(carla.VehicleLightState(self._lights))
+        self._actor.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0, hand_brake=True))
+        return py_trees.common.Status.RUNNING
+
+
+class CrossWhenEgoNear(AtomicBehavior):
+    """A walker standing at the kerb walks `distance` m along its heading at `speed` m/s
+    once the ego is within `release_dist` m of it, then stops and succeeds."""
+
+    def __init__(self, actor, ego, release_dist, distance, speed, state_fn, name='CrossWhenEgoNear'):
+        super().__init__(name, actor)
+        self._ego = ego
+        self._release_dist = release_dist
+        self._distance = distance
+        self._speed = speed
+        self._state_fn = state_fn
+        self._origin = self._direction = None
+
+    def initialise(self):
+        self._origin = None
+        fwd = CarlaDataProvider.get_transform(self._actor).get_forward_vector()
+        self._direction = carla.Vector3D(fwd.x, fwd.y, 0.0)
+        super().initialise()
+
+    def update(self):
+        location = CarlaDataProvider.get_location(self._actor)
+        if self._origin is None:
+            if location.distance(CarlaDataProvider.get_location(self._ego)) > self._release_dist:
+                return py_trees.common.Status.RUNNING
+            self._origin = location
+            log_event('crosswalk_walk', **self._state_fn())
+        if location.distance(self._origin) >= self._distance:
+            self._actor.apply_control(carla.WalkerControl(direction=self._direction, speed=0.0))
+            return py_trees.common.Status.SUCCESS
+        self._actor.apply_control(carla.WalkerControl(direction=self._direction, speed=self._speed))
+        return py_trees.common.Status.RUNNING
+
+
+def point_parameter(config, name):
+    """A route-file position like <exit_point x="1" y="2" z="0"/>, as a carla.Location."""
+    if name not in config.other_parameters:
+        raise ValueError("the route file needs <%s x= y= z=/> (make_turn_routes.py writes it)" % name)
+    p = config.other_parameters[name]
+    return carla.Location(x=float(p['x']), y=float(p['y']), z=float(p.get('z', 0.0)))
+
+
+class GlareTurnCrosswalk(BasicScenario):
+    """The ego turns left; a pedestrian crosses the road it turns into, out of a waiting car's headlights.
+
+    Parameters (route file; exit_point is required, the rest optional):
+        exit_point    where the road the ego turns into starts, past the junction
+        crossing_s    how far into that road the crosswalk's centre is, m (4)
+        side          'far': the pedestrian sets off from the far kerb, in front of the
+                      waiting car; 'near': from the kerb on the ego's side (far)
+        walker        the pedestrian's blueprint, fixed so every run looks the same
+                      (walker.pedestrian.0001)
+        speed         walking speed, m/s (1.6)
+        release_dist  the ego's distance to the pedestrian when they set off, m (18)
+        glare_car     'on': a lit car waits behind the crosswalk, facing the ego; 'off': none (on)
+        car_gap       its front bumper's gap behind the crosswalk, m (2)
+        street_lights 'on' (the leaderboard's default) or 'off' around the junction (on)
+        beams         the waiting car's 'low' or 'high' beams (low)
+
+    The event crosswalk_walk marks the moment the pedestrian sets off.
+    """
+
+    CROSSWALK_HALF_M = 2.0     # half a crosswalk's width
+    KERB_M = 1.0               # how far past the lane edge the pedestrian waits
+
+    def __init__(self, world, ego_vehicles, config, randomize=False, debug_mode=False,
+                 criteria_enable=True, timeout=90):
+        self._map = CarlaDataProvider.get_map()
+        exit_wp = self._map.get_waypoint(point_parameter(config, 'exit_point'))
+        self._cross_wp = along(exit_wp, get_value_parameter(config, 'crossing_s', float, 4.0))
+        self._inbound_wp = oncoming_lane(self._cross_wp)
+        self._side = get_value_parameter(config, 'side', str, 'far')
+        self._walker_model = get_value_parameter(config, 'walker', str, 'walker.pedestrian.0001')
+        self._speed = get_value_parameter(config, 'speed', float, 1.6)
+        self._release_dist = get_value_parameter(config, 'release_dist', float, 18.0)
+        self._glare_car = get_value_parameter(config, 'glare_car', str, 'on')
+        self._car_gap = get_value_parameter(config, 'car_gap', float, 2.0)
+        self._street_lights = get_value_parameter(config, 'street_lights', str, 'on')
+        beams = get_value_parameter(config, 'beams', str, 'low')
+        for name, value, allowed in (('side', self._side, ('far', 'near')),
+                                     ('glare_car', self._glare_car, ('on', 'off')),
+                                     ('street_lights', self._street_lights, ('on', 'off')),
+                                     ('beams', beams, tuple(BEAMS))):
+            if value not in allowed:
+                raise ValueError('%r must be %s, not %r' % (name, ' or '.join(map(repr, allowed)), value))
+        self._lights = BEAMS[beams]
+        self._car = None
+        self.timeout = timeout
+        super().__init__('GlareTurnCrosswalk', ego_vehicles, config, world, debug_mode,
+                         criteria_enable=criteria_enable)
+
+    def _start(self):
+        """Where the pedestrian waits, facing across the road, and how far they walk."""
+        lane = self._cross_wp.transform
+        right = lane.get_right_vector()               # from the inbound lane toward the ego's lane
+        half_out, inbound = self._cross_wp.lane_width / 2.0, self._inbound_wp.lane_width
+        far = half_out + inbound + self.KERB_M        # lane centre to the far kerb
+        near = half_out + self.KERB_M                 # lane centre to the near kerb
+        if self._side == 'far':
+            offset, sign = -far, 1.0
+        else:
+            offset, sign = near, -1.0
+        location = carla.Location(x=lane.location.x + right.x * offset, y=lane.location.y + right.y * offset,
+                                  z=lane.location.z + 1.0)
+        yaw = math.degrees(math.atan2(sign * right.y, sign * right.x))
+        return carla.Transform(location, carla.Rotation(yaw=yaw)), far + near
+
+    def _initialize_actors(self, config):
+        if self._glare_car == 'on':
+            # Its lane runs into the junction, so behind the crosswalk is further back along it.
+            for shift in (0.0, 2.0, 4.0):
+                wp = along(self._inbound_wp, -(self.CROSSWALK_HALF_M + self._car_gap + 2.5 + shift))
+                self._car = CarlaDataProvider.request_new_actor(CAR_MODEL, wp.transform, rolename=ROLE)
+                if self._car is not None:
+                    break
+            if self._car is None:
+                raise ValueError('could not spawn the waiting car behind the crosswalk at %s'
+                                 % self._cross_wp.transform.location)
+            self._car.set_light_state(carla.VehicleLightState(self._lights))
+            self.other_actors.append(self._car)
+
+        self._walk_start, self._walk_dist = self._start()
+        # CARLA scenario_runner's fix for walkers on large maps (MIT;
+        # DynamicObjectCrossing._replace_walker): spawn it
+        # under the ego and keep it there until it is placed at the kerb.
+        hidden = self.ego_vehicles[0].get_transform()
+        hidden.location.z -= 50
+        self._walker = CarlaDataProvider.request_new_actor(self._walker_model, hidden, rolename=ROLE)
+        if self._walker is None:
+            raise ValueError("couldn't spawn %s" % self._walker_model)
+        self._walker.set_simulate_physics(False)
+        self.other_actors.append(self._walker)
+
+    def _state(self):
+        ego = CarlaDataProvider.get_location(self.ego_vehicles[0])
+        state = {'walker_to_ego_m': round(CarlaDataProvider.get_location(self._walker).distance(ego), 1),
+                 'ego_speed_ms': round(CarlaDataProvider.get_velocity(self.ego_vehicles[0]), 1)}
+        if self._car is not None:
+            state['car_to_ego_m'] = round(CarlaDataProvider.get_location(self._car).distance(ego), 1)
+        return state
+
+    def _create_behavior(self):
+        ego = self.ego_vehicles[0]
+        root = py_trees.composites.Sequence(name='GlareTurnCrosswalk')
+        if self.route_mode:
+            root.add_child(ChangeRoadBehavior(num_front_vehicles=0))
+            root.add_child(ChangeOppositeBehavior(active=False))
+
+        main = py_trees.composites.Parallel(policy=py_trees.common.ParallelPolicy.SUCCESS_ON_ONE,
+                                            name='CrosswalkOutOfGlare')
+        if self._car is not None:
+            main.add_child(HoldStill(self._car, self._lights))
+        if self._street_lights == 'off':
+            main.add_child(StreetLightsOff(self._cross_wp.transform.location, 80.0))
+
+        walk = py_trees.composites.Sequence(name='Pedestrian')
+        if self.route_mode:
+            wait = py_trees.composites.Parallel(policy=py_trees.common.ParallelPolicy.SUCCESS_ON_ONE,
+                                                name='WaitAtKerb')
+            wait.add_child(MovePedestrianWithEgo(ego, self._walker, 100))
+            wait.add_child(InTriggerDistanceToLocation(ego, self._walk_start.location, 50.0))
+            walk.add_child(wait)
+        walk.add_child(PlaceBehindCar(self._walker, ego, lambda _: self._walk_start))
+        walk.add_child(LogEvent('crosswalk_placed', self._state))
+        walk.add_child(CrossWhenEgoNear(self._walker, ego, self._release_dist, self._walk_dist, self._speed,
+                                        self._state))
+        walk.add_child(LogEvent('crosswalk_clear', self._state))
+        walk.add_child(DriveDistance(ego, 30.0))
+        main.add_child(walk)
+        root.add_child(main)
+
+        if self.route_mode:
+            root.add_child(ChangeOppositeBehavior(active=True))
+            root.add_child(ChangeRoadBehavior(num_front_vehicles=BA_FRONT_VEHICLES))
+        root.add_child(ActorDestroy(self._walker))
+        if self._car is not None:
+            root.add_child(ActorDestroy(self._car))
+        return root
+
+    def _create_test_criteria(self):
+        if self.route_mode:
+            return []
+        return [CollisionTest(self.ego_vehicles[0])]
+
+    def __del__(self):
+        self.remove_all_actors()

@@ -5,6 +5,13 @@ Run it on the machine that ran DeepSight, then copy one folder to your laptop:
     python pull_run.py ~/glare_runs/94001_*_deepsight_*        # one or more run folders
     scp -r <user>@<machine>:glare_pulls ~/Downloads/            # on the laptop
 
+When the runs are repeats (run.py --repeat, folders named *_rep*), it then compares
+every repeated run in the destination, glare against no glare, and writes
+<dest>/baseline/: the averages ± std, the most similar no-glare / glare pairs
+judged on the reaction to the hazard, and where to find each pair's hazard in
+CAM_FRONT.mp4 (see baseline.py). Keep each scenario's repeats in their own --dest
+so they are not mixed with other runs; --no-baseline skips this.
+
 For each run folder it writes glare_pulls/<run name>/ with:
     summary.txt            driving score, route completion, any crashes, and DeepSight's
                            reasoning over the run: one line each time its reason (the
@@ -191,12 +198,23 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('runs', nargs='+', help='run folders (the ones holding results.json and Scenarios/)')
     ap.add_argument('--dest', default='~/glare_pulls', help='where to write (default %(default)s)')
+    ap.add_argument('--no-baseline', action='store_true',
+                    help="don't compare the repeated runs (*_rep*) afterwards")
     args = ap.parse_args()
     dest_root = os.path.expanduser(args.dest)
     for run in args.runs:
         if not os.path.isdir(run):
             sys.exit('not a folder: %s' % run)
         pull(run, dest_root)
+
+    # Repeated runs (run.py --repeat): compare every one in dest, glare against no glare
+    if args.no_baseline or not any('_rep' in os.path.basename(r.rstrip('/')) for r in args.runs):
+        return
+    import baseline
+    folders = baseline.usable([os.path.join(dest_root, '*_rep*')])
+    out = os.path.join(dest_root, 'baseline')
+    print(baseline.build(folders, out))
+    print('-> %s  (all %d repeated runs in %s)' % (out, len(folders), dest_root))
 
 
 if __name__ == '__main__':

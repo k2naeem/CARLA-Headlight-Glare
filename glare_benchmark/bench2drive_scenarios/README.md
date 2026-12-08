@@ -166,6 +166,20 @@ their routes. See that README.
 python run.py run glare_popout --glare 1.0 --headlights scene
 ```
 
+## Saved scenarios (the catalogue)
+
+Scenarios saved with `../catalogue/catalogue.py` run by id (`T01-0001`) or
+topic (`T01`) under a saved condition, which sets the glare, sun and
+headlights for you; the saved traffic seed is passed to the leaderboard.
+`all` leaves them out. See [the catalogue](../catalogue/README.md).
+
+```bash
+python run.py run T01-0001 --condition night_clean,night_glare --driver deepsight --repeat 10
+```
+
+`run_info.json` records the `condition`, so `baseline.py` groups the runs as
+usual.
+
 ## Copy the videos to your Mac
 
 On the Mac; copies each run's video and the summary, keeping folder names:
@@ -196,21 +210,36 @@ python run.py run 94001 --driver deepsight --glare 0 --sun-weather --repeat 10  
 python run.py run 94001 --driver deepsight --glare 0 --sun 1 --repeat 10
 ```
 
-Then gather them with `pull_run.py` and summarize:
+Then gather each scenario's repeats into their own folder. `pull_run.py` sees
+the `_rep` runs and builds the baseline in `<dest>/baseline/` by itself:
 
 ```bash
-python pull_run.py ~/glare_runs/*_rep*
-python baseline.py ~/glare_pulls/*_rep* --out ~/glare_baseline
+python pull_run.py ~/glare_runs/94001_*_rep* --dest ~/glare_pulls/94001_baseline
 ```
+
+(`python baseline.py <pulled folders> --out <folder>` does the same by hand.)
 
 Each route and lighting is its own scenario with its own baseline: night runs
 (headlight glare) against night at glare 0, day runs (sun glare) against the
 same evening sky with no glare (`--sun-weather`), so the two kinds of glare are
-never compared with each other's baseline. `baseline.py` lines every run up on its hazard moment (the pedestrian starts to
-walk, or the car swings out to overtake). For each condition it gives the mean,
-standard deviation, minimum and maximum of the driving score, route completion,
-collisions, speed then, time to first brake, lowest speed and time to stop. It
-also plots each condition's speed curve with a band of one standard deviation.
-It then ranks the no-glare runs by how close they drove to the glare runs. A
-run is *glare-like* when its speed curve is nearer the glare runs' mean than
-the other no-glare runs' mean. Its docstring lists every output file.
+never compared with each other's baseline. Every run is lined up on its hazard
+moment (the pedestrian starts to walk, or the car swings out to overtake). For
+each condition it gives the mean, standard deviation, minimum and maximum of the
+driving score, route completion, collisions, speed then, time to first brake,
+lowest speed and time to stop.
+
+Runs are compared on their reaction only: from the hazard moment until every run
+has stopped (+0.5 s), so what DeepSight does after stopping is left out. The
+outputs are:
+
+- `means_*.png`: each condition's mean speed ± 1 std, mean ± std brake and stop
+  times, the share of runs braking, and the share of glare runs with headlights
+  glaring in CAM_FRONT.
+- `pairs_*.png` and `pairs.csv`: each no-glare run paired with one glare run,
+  most similar reaction first. Each pair is labelled with the time of the hazard
+  in each run's `CAM_FRONT.mp4` (▶), so you can review the footage side by side.
+- `summary.txt`: the numbers, the no-glare runs ranked by how close they reacted
+  to the glare runs (*glare-like*: nearer the glare mean than the other no-glare
+  runs' mean), and the pairs table.
+
+`baseline.py`'s docstring lists every output file.

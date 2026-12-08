@@ -14,6 +14,9 @@ which bench2drive_scenarios/run.py reads:
 
     python run.py run glare_popout --glare 1.0 --headlights scene
 
+They are drafts: regenerating them can move them. Keep the ones you like
+with ../catalogue/catalogue.py, which saves them for good.
+
 Every scenario parameter is written into the route file with its default, so
 a route can be tuned by editing it (see glare_popout.py for what each means).
 These routes are ours, not Bench2Drive's, so they can go in git.
@@ -74,6 +77,35 @@ MIN_SPACING_M = 250.0 # between two spots in one town
 NIGHT = {'cloudiness': '10.0', 'fog_density': '0.0', 'precipitation': '0.0',
          'precipitation_deposits': '0.0', 'wetness': '0.0', 'sun_altitude_angle': '-90.0',
          'sun_azimuth_angle': '0.0', 'wind_intensity': '10.0'}
+
+
+# Catalogue topic of each variant (glare_benchmark/catalogue): T03 a pedestrian
+# steps out mid-block, T07 an overtake into the ego's lane.
+TOPIC = {'Pedestrian': 'T03', 'Overtake': 'T07'}
+
+
+def save_index(family, entries):
+    """Write routes/index.json with `entries` as `family`'s routes, keeping the
+    other families' (make_turn_routes.py writes its own)."""
+    path = os.path.join(ROUTES, 'index.json')
+    kept = []
+    if os.path.exists(path):
+        with open(path, encoding='utf-8') as fh:
+            kept = [s for s in json.load(fh)['scenarios'] if s['family'] != family]
+    with open(path, 'w', encoding='utf-8') as fh:
+        json.dump({'source': 'custom_scenarios/make_routes.py and make_turn_routes.py',
+                   'scenarios': kept + entries}, fh, indent=1)
+
+
+def carla_api(path):
+    """Import the carla module of the CARLA 0.9.15 folder `path` (default $CARLA_ROOT)."""
+    carla_root = path or os.environ.get('CARLA_ROOT')
+    if not carla_root or not os.path.isdir(os.path.expanduser(carla_root)):
+        sys.exit('Set --carla or CARLA_ROOT to your CARLA 0.9.15 folder (now: %r).' % carla_root)
+    carla_root = os.path.abspath(os.path.expanduser(carla_root))
+    sys.path.insert(0, os.path.join(carla_root, 'PythonAPI', 'carla'))
+    import carla
+    return carla, carla_root
 
 
 def load_map(carla, carla_root, town):
@@ -180,11 +212,7 @@ def main():
     ap.add_argument('--count', type=int, default=2, help='spots per town (default 2)')
     args = ap.parse_args()
 
-    carla_root = os.path.abspath(os.path.expanduser(args.carla or os.environ.get('CARLA_ROOT') or ''))
-    if not os.path.isdir(carla_root):
-        sys.exit('Set --carla or CARLA_ROOT to your CARLA 0.9.15 folder.')
-    sys.path.insert(0, os.path.join(carla_root, 'PythonAPI', 'carla'))
-    import carla
+    carla, carla_root = carla_api(args.carla)
 
     out = os.path.join(ROUTES, FAMILY)
     if os.path.isdir(out):
@@ -204,14 +232,15 @@ def main():
                 path = os.path.join(out, name + '.xml')
                 route_xml(route_id, town, scenario, params, spot).write(
                     path, encoding='utf-8', xml_declaration=True)
+                topic = next(t for prefix, t in TOPIC.items() if variant.startswith(prefix))
                 saved.append({'id': str(route_id), 'name': name, 'family': FAMILY, 'scenario': scenario,
-                              'variant': variant, 'town': town, 'file': os.path.relpath(path, ROUTES),
+                              'variant': variant, 'topic': topic, 'sun_offset': 0.0,
+                              'town': town, 'file': os.path.relpath(path, ROUTES),
                               'meet': [round(meet.x, 1), round(meet.y, 1)], 'sidewalk': spot['sidewalk']})
                 print('   %s  M at (%.0f, %.0f)%s' % (name, meet.x, meet.y,
                                                        '' if spot['sidewalk'] else '  no sidewalk'))
 
-    with open(os.path.join(ROUTES, 'index.json'), 'w', encoding='utf-8') as fh:
-        json.dump({'source': 'custom_scenarios/make_routes.py', 'scenarios': saved}, fh, indent=1)
+    save_index(FAMILY, saved)
     if not saved:
         sys.exit('No straight two-way stretch of %.0f m found; try other --towns.' % (BEFORE_M + AFTER_M))
     print('Saved %d routes to %s' % (len(saved), out))

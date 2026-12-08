@@ -25,6 +25,13 @@ once ../custom_scenarios/make_routes.py has written their routes:
 
     python run.py run glare_popout --glare 1.0 --headlights scene
 
+Scenarios saved in the catalogue (../catalogue) run by id or topic, under a
+condition saved with them; the condition sets the glare, sun and headlight
+options, and the saved traffic seed is used:
+
+    python run.py run T01-0001 --condition night_glare --driver deepsight
+    python run.py run T01 --condition night_clean,night_glare --repeat 10
+
 Paths come from options or environment variables:
     --b2d    / B2D_DIR     the Bench2Drive folder: DeepSight's repo/bench2drive
                            (its leaderboard runs at 10 Hz, as DeepSight expects)
@@ -62,6 +69,7 @@ INDEX = os.path.join(SCENARIOS, 'index.json')
 CUSTOM = os.path.join(os.path.dirname(HERE), 'custom_scenarios')
 CUSTOM_ROUTES = os.path.join(CUSTOM, 'routes')       # written by custom_scenarios/make_routes.py
 CUSTOM_MODULES = ('glare_popout.py',)                # our scenario classes
+CATALOGUE = os.path.join(os.path.dirname(HERE), 'catalogue')   # saved scenarios (catalogue.py)
 
 # Sun glare. Used when --sun is on and no angle is given: a low sun just above
 # the road ahead, where sun-glare crashes happen in real life (the sun 5-15
@@ -147,10 +155,34 @@ def load_index():
                 for s in json.load(fh)['scenarios']:
                     scenarios.append(dict(s, file=os.path.join(folder, s['file']),
                                           custom=folder == CUSTOM_ROUTES))
+    scenarios += load_catalogue()
     if not scenarios:
         sys.exit('No saved scenarios yet. Run: python run.py extract '
                  '(and python ../custom_scenarios/make_routes.py for ours)')
     return scenarios
+
+
+def load_catalogue():
+    """The catalogue's saved scenarios: id T01-0001, family its topic (T01)."""
+    saved = []
+    if not os.path.isdir(CATALOGUE):
+        return saved
+    for topic in sorted(os.listdir(CATALOGUE)):
+        folder = os.path.join(CATALOGUE, topic)
+        if not os.path.isdir(folder):
+            continue
+        for sid in sorted(os.listdir(folder)):
+            path = os.path.join(folder, sid, 'scenario.json')
+            if not os.path.exists(path):
+                continue
+            with open(path, encoding='utf-8') as fh:
+                s = json.load(fh)
+            saved.append({'id': s['id'], 'name': '%s_%s_%s' % (s['id'], s['variant'], s['town']),
+                          'family': s['topic'], 'scenario': s['scenario'], 'variant': s['variant'],
+                          'town': s['town'], 'file': os.path.join(folder, sid, 'route.xml'), 'custom': True,
+                          'catalogue_id': s['id'], 'status': s['status'], 'seed': s['seed'],
+                          'conditions': s['conditions'], 'split': s['split']})
+    return saved
 
 
 # --- extract --------------------------------------------------------------------
@@ -204,10 +236,10 @@ def cmd_list(args):
 
 def select(target, scenarios):
     """Scenarios for 'all', a family, or comma-separated route ids."""
-    if target == 'all':
-        return scenarios
-    if target in families(scenarios):
-        return [s for s in scenarios if s['family'] == target]
+    if target == 'all':                     # saved scenarios run by topic or id, with --condition
+        return [s for s in scenarios if not s.get('catalogue_id')]
+    if target in families(scenarios):       # a retired saved scenario runs only by its id
+        return [s for s in scenarios if s['family'] == target and s.get('status') != 'retired']
     wanted = [t.strip() for t in target.split(',') if t.strip()]
     by_id = {s['id']: s for s in scenarios}
     missing = [w for w in wanted if w not in by_id]
@@ -301,17 +333,18 @@ def route_heading(route):
     return 0.0
 
 
-def sun_route(route_file, run_dir, altitude, offset):
+def sun_route(route_file, run_dir, altitude, offset, fixed_azimuth=None):
     """A copy of the route, in the run folder, whose weather is SUN_WEATHER
     with the sun `altitude` degrees up and `offset` degrees right of where the
-    route sets off. Returns its path and, for the record, the sun's place."""
+    route sets off (or at `fixed_azimuth`, a saved scenario's). Returns its
+    path and, for the record, the sun's place."""
     sys.path.insert(0, REPO)
     from sun_glare import azimuth_for_yaw              # needs the glare env (numpy, cv2)
     tree = ET.parse(route_file)
     placed = []
     for route in tree.getroot().iter('route'):
         heading = route_heading(route)
-        azimuth = azimuth_for_yaw(heading + offset)
+        azimuth = azimuth_for_yaw(heading + offset) if fixed_azimuth is None else fixed_azimuth
         for old in route.findall('weathers'):
             route.remove(old)
         weathers = ET.SubElement(route, 'weathers')
@@ -353,7 +386,38 @@ def leaderboard_env(args, b2d, carla, run_dir, route_file, scenario_root):
     return env
 
 
-def run_one(args, b2d, carla, scenario, out_root, rep=1):
+def evaluator_has_seed(b2d):
+    """Whether this leaderboard takes --traffic-manager-seed."""
+    path = os.path.join(b2d, 'leaderboard', 'leaderboard', 'leaderboard_evaluator.py')
+    with open(path, encoding='utf-8') as fh:
+        return '--traffic-manager-seed' in fh.read()
+
+
+def with_condition(args, scenario, name):
+    """A copy of args with a saved scenario's condition `name` applied."""
+    run_args = argparse.Namespace(**vars(args))
+    for key, value in scenario['conditions'][name].items():
+        if key == 'headlights' and args.driver == 'deepsight':
+            continue                                   # DeepSight always keeps the scene's
+        setattr(run_args, key, value)
+    run_args.condition = name
+    return run_args
+
+
+def runs_of(args, scenario):
+    """(args, condition) for each run of one scenario: one per --condition of a saved
+    scenario, or the command line's settings as they are for any other."""
+    if not scenario.get('conditions'):
+        return [(args, None)]
+    have = list(scenario['conditions'])
+    names = have if args.condition == 'all' else [c.strip() for c in args.condition.split(',')]
+    missing = [c for c in names if c not in have]
+    if missing:
+        sys.exit('%s has no condition %s (it has: %s)' % (scenario['id'], ', '.join(missing), ', '.join(have)))
+    return [(with_condition(args, scenario, c), c) for c in names]
+
+
+def run_one(args, b2d, carla, scenario, out_root, rep=1, condition=None):
     stamp = datetime.datetime.now().strftime('%Y%m%d-%H%M%S')
     if args.repeat > 1:
         stamp = 'rep%02d_%s' % (rep, stamp)                              # rep03 = the third of --repeat runs
@@ -367,7 +431,8 @@ def run_one(args, b2d, carla, scenario, out_root, rep=1):
     os.makedirs(run_dir)
     route_file, placed = scenario['file'], []
     if sky:
-        route_file, placed = sun_route(route_file, run_dir, args.sun_altitude, args.sun_offset)
+        route_file, placed = sun_route(route_file, run_dir, args.sun_altitude, args.sun_offset,
+                                       getattr(args, 'sun_azimuth', None))
         print('sun: %.1f deg up, %.1f deg right of the start heading (%s)'
               % (args.sun_altitude, args.sun_offset, route_file), flush=True)
     overlay = scenario_overlay(b2d) if scenario.get('custom') else None
@@ -379,6 +444,12 @@ def run_one(args, b2d, carla, scenario, out_root, rep=1):
            '--agent-config=%s' % (args.checkpoint if args.driver == 'deepsight' else args.driver),
            '--debug=0', '--resume=True', '--port=%d' % args.port,
            '--traffic-manager-port=%d' % args.tm_port, '--gpu-rank=%d' % args.gpu]
+    seed = scenario.get('seed')
+    if seed is not None:
+        if evaluator_has_seed(b2d):
+            cmd.append('--traffic-manager-seed=%d' % seed)
+        else:
+            print('note: this leaderboard has no --traffic-manager-seed; it uses its own fixed seed', flush=True)
 
     print('\n=== %s' % os.path.basename(run_dir), flush=True)
     started = datetime.datetime.now().isoformat(timespec='seconds')
@@ -397,7 +468,7 @@ def run_one(args, b2d, carla, scenario, out_root, rep=1):
     with open(os.path.join(run_dir, 'run_info.json'), 'w', encoding='utf-8') as fh:
         sun = (dict(sun_level=args.sun, sun_altitude=args.sun_altitude, sun_offset=args.sun_offset,
                     sun_placed=placed) if sky else {})
-        json.dump(dict(scenario, glare_level=args.glare, glare_size=args.glare_size, **sun,
+        json.dump(dict(scenario, glare_level=args.glare, glare_size=args.glare_size, **sun, condition=condition,
                        headlights=args.headlights, driver=args.driver, repeat=rep, started=started,
                        finished=datetime.datetime.now().isoformat(timespec='seconds'),
                        exit_status=status), fh, indent=1)
@@ -414,6 +485,12 @@ def cmd_run(args):
     if not os.path.exists(os.path.join(b2d, 'leaderboard', 'leaderboard', 'leaderboard_evaluator.py')):
         sys.exit('No Bench2Drive leaderboard in %s (python run.py check)' % b2d)
     scenarios = select(args.target, load_index())
+    saved = [s['id'] for s in scenarios if s.get('conditions')]
+    if saved and not args.condition:
+        sys.exit('Saved scenarios (%s) run under a saved condition: add --condition '
+                 'night_clean, night_glare, day_clean, day_glare, a comma list, or all' % ', '.join(saved))
+    if args.condition and len(saved) < len(scenarios):
+        sys.exit('--condition is only for saved scenarios (../catalogue); the others take --glare, --sun etc.')
     if args.driver == 'deepsight':
         args.checkpoint = args.checkpoint or os.environ.get('DEEPSIGHT_CKPT')
         if not args.checkpoint or not os.path.isdir(os.path.expanduser(args.checkpoint)):
@@ -430,8 +507,12 @@ def cmd_run(args):
     print('%d scenario(s) x %d run(s), glare %g (size %g)%s, headlights %s, driver %s -> %s'
           % (len(scenarios), args.repeat, args.glare, args.glare_size, sun, args.headlights, args.driver, out_root))
 
-    failed = ['%s (run %d)' % (s['name'], rep) for s in scenarios for rep in range(1, args.repeat + 1)
-              if run_one(args, b2d, carla, s, out_root, rep) != 0]
+    if args.condition:
+        print('conditions %s: their saved glare, sun and headlight settings replace the ones above'
+              % args.condition)
+    failed = ['%s%s (run %d)' % (s['name'], ' ' + c if c else '', rep)
+              for s in scenarios for run_args, c in runs_of(args, s) for rep in range(1, args.repeat + 1)
+              if run_one(run_args, b2d, carla, s, out_root, rep, c) != 0]
     print()
     summarize(out_root)
     if failed:
@@ -555,7 +636,8 @@ def main():
     sub.add_parser('list', help='list the saved scenarios')
     sub.add_parser('check', parents=[paths], help='check that this machine can run them')
     r = sub.add_parser('run', parents=[paths], help='run scenarios, one leaderboard call each')
-    r.add_argument('target', help='all, a family (glare_popout for ours), or route ids like 3410,3436')
+    r.add_argument('target', help='all, a family (glare_popout for ours, T01 for a catalogue topic), '
+                                  'or ids like 3410,3436 or T01-0001')
     r.add_argument('--glare', type=float, default=1.0, help='glare level, 0 to 2 (default 1.0)')
     r.add_argument('--glare-size', type=float, default=1.0,
                    help='glare size: 2 makes every part of the glare twice as large (default 1)')
@@ -571,6 +653,12 @@ def main():
     r.add_argument('--sun-offset', type=float, default=SUN_OFFSET_DEFAULT,
                    help="with --sun or --sun-weather: degrees right of the ego's starting heading "
                         '(default %g = straight ahead; negative = left)' % SUN_OFFSET_DEFAULT)
+    r.add_argument('--sun-azimuth', type=float,
+                   help="with --sun or --sun-weather: the sun's sun_azimuth_angle itself, instead of "
+                        '--sun-offset (saved scenarios set it)')
+    r.add_argument('--condition',
+                   help='saved scenarios only: night_clean, night_glare, day_clean, day_glare, a comma '
+                        'list, or all; each sets the glare, sun and headlights saved with the scenario')
     r.add_argument('--repeat', type=int, default=1,
                    help='run each route this many times, each in its own folder, for a baseline '
                         '(DeepSight drives a little differently each time; see baseline.py)')
