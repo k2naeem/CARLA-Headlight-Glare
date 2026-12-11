@@ -127,8 +127,20 @@ Once, to write the routes (reads the maps' OpenDRIVE files, no CARLA server):
 python make_routes.py
 ```
 
-It prints each spot it picked, two per town in Town01, 02, 03, 05 and 10HD.
-Each spot gets one route per variant:
+It prints each spot it picked, up to `--count` per town (2 by default). A spot
+needs two-way road, one lane each way and no junction, from the trigger point to
+70 m past the meeting point, bending no more than `--max-bend` degrees (15 by
+default) either side of it; the 30 m lead-in and the route's end can be any road.
+Most of Town02, 03, 05 and 10HD is multi-lane or in short blocks, so they give few
+or no spots; Town01, Town07 (rural two-lane roads), Town04, Town12 and Town13 give
+more:
+
+```bash
+python make_routes.py --towns Town01,Town04,Town07,Town12,Town13 --count 6
+```
+
+Each spot gets one route per variant (the overtakes only where 90 m of such road
+follows the meeting point, since their cars start ~85 m past it):
 
 | Ids | Variant | |
 | --- | --- | --- |

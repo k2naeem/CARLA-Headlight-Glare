@@ -7,8 +7,11 @@ Run on the Ubuntu machine, from the conda env with the CARLA 0.9.15 Python API:
     python make_routes.py --duration 15,60      # spread route lengths over 15-60 s instead
 
 No CARLA server is needed: each town's OpenDRIVE file is read straight from
-$CARLA_ROOT. A spot is a straight stretch of two-way road, one lane each way,
-with no junction for the whole scenario. Each spot gets one route per
+$CARLA_ROOT. A spot is a stretch of two-way road, one lane each way, with no
+junction, from the trigger point to 70 m past the meeting point M, bending no
+more than --max-bend degrees (15 by default) either side of M. The 30 m lead-in
+before it and the end of the route after it can be any road. The overtake
+variants need 90 m past M for their cars, so they are only written where it is. Each spot gets one route per
 variant (VARIANTS), at the same place, so they compare like for like. Routes
 go to routes/glare_popout/<id>_<variant>_<town>.xml plus routes/index.json,
 which bench2drive_scenarios/run.py reads:
@@ -79,9 +82,15 @@ VARIANTS = {
 }
 LEAD_IN_M = 30.0      # route before the trigger point, so the ego is up to speed
 BEFORE_M = LEAD_IN_M + max(p['distance'] for _, _, p in VARIANTS.values())   # route start to M
-AFTER_M = 90.0        # M to the route end; also room for the oncoming cars to wait (the
-                      # second car of PedestrianTwoCarsDark starts ~65 m past M)
-MAX_TURN_DEG = 8.0    # how much the road may bend over the whole stretch
+AFTER_M = 90.0        # M to the route end
+# Only the part the hazard happens on must be straight and two-way: from the
+# farthest trigger point to M, and on past M for the oncoming cars (the second car
+# of PedestrianTwoCarsDark starts ~65 m past M). The lead-in before it and the end
+# of the route after it can be any road, through junctions too.
+STRAIGHT_BEFORE_M = BEFORE_M - LEAD_IN_M
+STRAIGHT_AFTER_M = 70.0
+OVERTAKE_AFTER_M = 90.0   # the overtakes' cars start ~85 m past M, so they need this much
+MAX_TURN_DEG = 15.0   # default for how much the road may bend either side of M (--max-bend)
 MIN_SPACING_M = 250.0 # between two spots in one town
 
 # Route length. Durations are estimates: an assumed town speed and pull-away time
@@ -151,8 +160,9 @@ def oncoming_if_two_way(carla, wp):
     return left
 
 
-def walk(carla, wp, length, forward, step=2.0):
-    """The waypoint `length` m along wp's lane if the road stays straight and two-way; else None."""
+def walk(carla, wp, length, forward, step=2.0, max_turn=MAX_TURN_DEG):
+    """The waypoint `length` m along wp's lane if it bends no more than max_turn
+    degrees from wp's heading and stays two-way; else None."""
     yaw = wp.transform.rotation.yaw
     travelled = 0.0
     while travelled < length:
@@ -162,32 +172,43 @@ def walk(carla, wp, length, forward, step=2.0):
         wp = found[0]
         travelled += step
         turn = (wp.transform.rotation.yaw - yaw + 180.0) % 360.0 - 180.0
-        if abs(turn) > MAX_TURN_DEG or oncoming_if_two_way(carla, wp) is None:
+        if abs(turn) > max_turn or oncoming_if_two_way(carla, wp) is None:
             return None
     return wp
 
 
-def find_spots(carla, town_map, count):
-    """Up to `count` meet points M, at least MIN_SPACING_M apart, sidewalks first."""
+def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG):
+    """Up to `count` meet points M, at least MIN_SPACING_M apart, sidewalks first.
+
+    The hazard part (STRAIGHT_BEFORE_M before M to STRAIGHT_AFTER_M after it) must
+    be straight and two-way; the route's lead-in and end only need road to drive on.
+    """
     candidates = []
     for wp in town_map.generate_waypoints(5.0):
         onc = oncoming_if_two_way(carla, wp)
         if onc is None:
             continue
-        start, end = walk(carla, wp, BEFORE_M, False), walk(carla, wp, AFTER_M, True)
-        if start is None or end is None:
+        straight_start = walk(carla, wp, STRAIGHT_BEFORE_M, False, max_turn=max_turn)
+        straight_end = walk(carla, wp, STRAIGHT_AFTER_M, True, max_turn=max_turn)
+        if straight_start is None or straight_end is None:
             continue
+        start, back = extend_back(straight_start, BEFORE_M - STRAIGHT_BEFORE_M)
+        end, on = extend_forward(straight_end, AFTER_M - STRAIGHT_AFTER_M)
+        if back < BEFORE_M - STRAIGHT_BEFORE_M - 0.5 or on < AFTER_M - STRAIGHT_AFTER_M - 0.5:
+            continue                         # the road begins or ends too soon
         far = onc.get_right_lane()
         sidewalk = far is not None and far.lane_type == carla.LaneType.Sidewalk
+        overtake_ok = walk(carla, wp, OVERTAKE_AFTER_M, True, max_turn=max_turn) is not None
         candidates.append((not sidewalk, round(wp.transform.location.x), round(wp.transform.location.y),
-                           wp, start, end, sidewalk))
+                           dict(meet=wp, start=start, straight_start=straight_start, straight_end=straight_end,
+                                end=end, sidewalk=sidewalk, overtake_ok=overtake_ok)))
     candidates.sort(key=lambda c: c[:3])
 
     spots = []
-    for *_, wp, start, end, sidewalk in candidates:
-        loc = wp.transform.location
+    for *_, spot in candidates:
+        loc = spot['meet'].transform.location
         if all(loc.distance(s['meet'].transform.location) >= MIN_SPACING_M for s in spots):
-            spots.append({'meet': wp, 'start': start, 'end': end, 'sidewalk': sidewalk})
+            spots.append(spot)
         if len(spots) == count:
             break
     return spots
@@ -225,6 +246,21 @@ def extend_back(wp, length, step=5.0):
     return wp, walked
 
 
+def extend_forward(wp, length, step=5.0):
+    """As extend_back, going forward: wp walked `length` m on, as straight as it can
+    go where lanes split; stops early where the lane ends. Returns (waypoint, metres)."""
+    walked = 0.0
+    while walked < length - 0.1:
+        hop = min(step, length - walked)
+        found = wp.next(hop)
+        if not found:
+            break
+        yaw = wp.transform.rotation.yaw
+        wp = min(found, key=lambda w: abs((w.transform.rotation.yaw - yaw + 180.0) % 360.0 - 180.0))
+        walked += hop
+    return wp, walked
+
+
 def heading(a, b):
     """World yaw, in degrees, from waypoint a to waypoint b."""
     la, lb = a.transform.location, b.transform.location
@@ -247,11 +283,12 @@ def route_xml(route_id, town, scenario, params, spot, first):
     trigger = spot['meet'].previous(float(params['distance']))[0]
     routes = ET.Element('routes')
     route = ET.SubElement(routes, 'route', {'id': str(route_id), 'town': town,
-                                            'heading': '%.1f' % heading(spot['start'], spot['meet'])})
+                                            'heading': '%.1f' % heading(spot['straight_start'], spot['meet'])})
     waypoints = ET.SubElement(route, 'waypoints')
     if first is not spot['start']:
         position(waypoints, 'position', first)
-    for key in ('start', 'meet', 'end'):
+    # Every stretch's ends, so the route follows the roads the spot was found on.
+    for key in ('start', 'straight_start', 'meet', 'straight_end', 'end'):
         position(waypoints, 'position', spot[key])
     scenarios = ET.SubElement(route, 'scenarios')
     node = ET.SubElement(scenarios, 'scenario', {'name': '%s_1' % scenario, 'type': scenario})
@@ -283,6 +320,8 @@ def main():
     ap.add_argument('--towns', default='Town01,Town02,Town03,Town05,Town10HD',
                     help='comma-separated towns (default %(default)s)')
     ap.add_argument('--count', type=int, default=2, help='spots per town (default 2)')
+    ap.add_argument('--max-bend', type=float, default=MAX_TURN_DEG,
+                    help='how many degrees the hazard road may bend either side of M (default %(default)g)')
     ap.add_argument('--duration', default='%g,%g' % DURATION_S,
                     help='MIN,MAX estimated route duration in seconds, spread over the spots '
                          '(default %(default)s)')
@@ -298,12 +337,14 @@ def main():
 
     saved, k = [], 0
     for town in [t.strip() for t in args.towns.split(',') if t.strip()]:
-        spots = find_spots(carla, load_map(carla, carla_root, town), args.count)
+        spots = find_spots(carla, load_map(carla, carla_root, town), args.count, args.max_bend)
         print('%-9s %d spot(s)' % (town, len(spots)))
         for spot in spots:
             k += 1
             meet = spot['meet'].transform.location
             for variant, (scenario, first_id, params) in VARIANTS.items():
+                if scenario == 'GlareOncomingOvertake' and not spot['overtake_ok']:
+                    continue                                   # too little straight road for its cars
                 route_id = first_id + k
                 name = '%d_%s_%s' % (route_id, variant, town)
                 path = os.path.join(out, name + '.xml')
@@ -328,7 +369,8 @@ def main():
 
     save_index(FAMILY, saved)
     if not saved:
-        sys.exit('No straight two-way stretch of %.0f m found; try other --towns.' % (BEFORE_M + AFTER_M))
+        sys.exit('No straight two-way stretch of %.0f m found; try other --towns or a larger --max-bend.'
+                 % (STRAIGHT_BEFORE_M + STRAIGHT_AFTER_M))
     print('Saved %d routes to %s' % (len(saved), out))
 
 
