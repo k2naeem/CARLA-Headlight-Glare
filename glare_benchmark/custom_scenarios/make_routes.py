@@ -191,7 +191,8 @@ def walk(carla, wp, length, forward, step=2.0, max_turn=MAX_TURN_DEG, why=None):
 
 
 def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None):
-    """Up to `count` meet points M, at least MIN_SPACING_M apart, sidewalks first.
+    """Up to `count` meet points M, spread over the map and at least MIN_SPACING_M
+    apart, sidewalks first.
 
     The hazard part (STRAIGHT_BEFORE_M before M to STRAIGHT_AFTER_M after it) must
     be straight and two-way; the route's lead-in and end only need road to drive on.
@@ -225,15 +226,27 @@ def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None):
                                 end=end, sidewalk=sidewalk, overtake_ok=overtake_ok)))
     candidates.sort(key=lambda c: c[:3])
 
-    spots = []
-    for *_, spot in candidates:
-        loc = spot['meet'].transform.location
-        if all(loc.distance(s['meet'].transform.location) >= MIN_SPACING_M for s in spots):
-            spots.append(spot)
-        elif why is not None:
-            why['fits, but within %.0f m of a spot already picked' % MIN_SPACING_M] += 1
-        if len(spots) == count:
-            break
+    # Spread the spots over the map: the first is the lowest-x candidate, and each
+    # next one is the candidate farthest from every spot picked so far (spots with a
+    # sidewalk first). Repeatable, since nothing is random.
+    spots, gap = [], {}
+    for want_sidewalk in (True, False):
+        pool = [c[-1] for c in candidates if c[-1]['sidewalk'] == want_sidewalk]
+        for c in pool:
+            loc = c['meet'].transform.location
+            gap[id(c)] = min((loc.distance(s['meet'].transform.location) for s in spots), default=float('inf'))
+        while pool and len(spots) < count:
+            best = max(pool, key=lambda c: gap[id(c)])
+            if gap[id(best)] < MIN_SPACING_M:
+                break                        # every candidate left is too close to a spot
+            spots.append(best)
+            pool.remove(best)
+            here = best['meet'].transform.location
+            for c in pool:
+                gap[id(c)] = min(gap[id(c)], c['meet'].transform.location.distance(here))
+    if why is not None and len(candidates) > len(spots):
+        why['fits, but not picked (--count reached, or within %.0f m of a spot)' % MIN_SPACING_M] += \
+            len(candidates) - len(spots)
     return spots
 
 
