@@ -35,6 +35,7 @@ a route can be tuned by editing it (see glare_popout.py for what each means).
 These routes are ours, not Bench2Drive's, so they can go in git.
 """
 import argparse
+import collections
 import glob
 import json
 import math
@@ -135,11 +136,13 @@ def carla_api(path):
 
 
 def load_map(carla, carla_root, town):
-    pattern = os.path.join(carla_root, 'CarlaUE4', 'Content', 'Carla', 'Maps', '**', 'OpenDrive',
-                           town + '.xodr')
-    found = glob.glob(pattern, recursive=True)
+    """The town's map from its OpenDRIVE file under carla_root, or None if there is none
+    (Town12/13 come with CARLA's AdditionalMaps package)."""
+    maps = os.path.join(carla_root, 'CarlaUE4', 'Content', 'Carla', 'Maps')
+    found = (glob.glob(os.path.join(maps, '**', 'OpenDrive', town + '.xodr'), recursive=True)
+             or glob.glob(os.path.join(carla_root, '**', town + '.xodr'), recursive=True))
     if not found:
-        sys.exit('No OpenDRIVE file for %s under %s' % (town, carla_root))
+        return None
     with open(found[0], encoding='utf-8') as fh:
         return carla.Map(town, fh.read())
 
@@ -160,24 +163,34 @@ def oncoming_if_two_way(carla, wp):
     return left
 
 
-def walk(carla, wp, length, forward, step=2.0, max_turn=MAX_TURN_DEG):
+def walk(carla, wp, length, forward, step=2.0, max_turn=MAX_TURN_DEG, why=None):
     """The waypoint `length` m along wp's lane if it bends no more than max_turn
-    degrees from wp's heading and stays two-way; else None."""
+    degrees from wp's heading and stays two-way; else None (and, with a `why`
+    Counter, counts the reason under 'before:' or 'after:' M)."""
+    side = 'after' if forward else 'before'
+
+    def fail(reason):
+        if why is not None:
+            why['%s M: %s' % (side, reason)] += 1
+        return None
+
     yaw = wp.transform.rotation.yaw
     travelled = 0.0
     while travelled < length:
         found = wp.next(step) if forward else wp.previous(step)
         if len(found) != 1:
-            return None                      # the lane forks or ends
+            return fail('the lane forks or ends (a junction)')
         wp = found[0]
         travelled += step
         turn = (wp.transform.rotation.yaw - yaw + 180.0) % 360.0 - 180.0
-        if abs(turn) > max_turn or oncoming_if_two_way(carla, wp) is None:
-            return None
+        if abs(turn) > max_turn:
+            return fail('bends more than --max-bend')
+        if oncoming_if_two_way(carla, wp) is None:
+            return fail('stops being one lane each way')
     return wp
 
 
-def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG):
+def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None):
     """Up to `count` meet points M, at least MIN_SPACING_M apart, sidewalks first.
 
     The hazard part (STRAIGHT_BEFORE_M before M to STRAIGHT_AFTER_M after it) must
@@ -185,17 +198,25 @@ def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG):
     """
     candidates = []
     for wp in town_map.generate_waypoints(5.0):
+        if why is not None:
+            why['road points checked'] += 1
         onc = oncoming_if_two_way(carla, wp)
         if onc is None:
+            if why is not None:
+                why['at M: not one lane each way (multi-lane, one-way or a junction)'] += 1
             continue
-        straight_start = walk(carla, wp, STRAIGHT_BEFORE_M, False, max_turn=max_turn)
-        straight_end = walk(carla, wp, STRAIGHT_AFTER_M, True, max_turn=max_turn)
-        if straight_start is None or straight_end is None:
+        straight_start = walk(carla, wp, STRAIGHT_BEFORE_M, False, max_turn=max_turn, why=why)
+        if straight_start is None:
+            continue
+        straight_end = walk(carla, wp, STRAIGHT_AFTER_M, True, max_turn=max_turn, why=why)
+        if straight_end is None:
             continue
         start, back = extend_back(straight_start, BEFORE_M - STRAIGHT_BEFORE_M)
         end, on = extend_forward(straight_end, AFTER_M - STRAIGHT_AFTER_M)
         if back < BEFORE_M - STRAIGHT_BEFORE_M - 0.5 or on < AFTER_M - STRAIGHT_AFTER_M - 0.5:
-            continue                         # the road begins or ends too soon
+            if why is not None:
+                why['the road begins or ends within the lead-in or route end'] += 1
+            continue
         far = onc.get_right_lane()
         sidewalk = far is not None and far.lane_type == carla.LaneType.Sidewalk
         overtake_ok = walk(carla, wp, OVERTAKE_AFTER_M, True, max_turn=max_turn) is not None
@@ -209,6 +230,8 @@ def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG):
         loc = spot['meet'].transform.location
         if all(loc.distance(s['meet'].transform.location) >= MIN_SPACING_M for s in spots):
             spots.append(spot)
+        elif why is not None:
+            why['fits, but within %.0f m of a spot already picked' % MIN_SPACING_M] += 1
         if len(spots) == count:
             break
     return spots
@@ -320,6 +343,8 @@ def main():
     ap.add_argument('--towns', default='Town01,Town02,Town03,Town05,Town10HD',
                     help='comma-separated towns (default %(default)s)')
     ap.add_argument('--count', type=int, default=2, help='spots per town (default 2)')
+    ap.add_argument('--explain', action='store_true',
+                    help="print, per town, why road points were turned down as spots")
     ap.add_argument('--max-bend', type=float, default=MAX_TURN_DEG,
                     help='how many degrees the hazard road may bend either side of M (default %(default)g)')
     ap.add_argument('--duration', default='%g,%g' % DURATION_S,
@@ -337,8 +362,18 @@ def main():
 
     saved, k = [], 0
     for town in [t.strip() for t in args.towns.split(',') if t.strip()]:
-        spots = find_spots(carla, load_map(carla, carla_root, town), args.count, args.max_bend)
+        town_map = load_map(carla, carla_root, town)
+        if town_map is None:
+            print('%-9s skipped: no OpenDRIVE file under %s (Town12/13 need AdditionalMaps)' % (town, carla_root))
+            continue
+        why = collections.Counter() if args.explain else None
+        spots = find_spots(carla, town_map, args.count, args.max_bend, why)
         print('%-9s %d spot(s)' % (town, len(spots)))
+        if why is not None:
+            checked = why.pop('road points checked', 0)
+            print('          %d road points checked as M; turned down:' % checked)
+            for reason, n in why.most_common():
+                print('            %6d  %s' % (n, reason))
         for spot in spots:
             k += 1
             meet = spot['meet'].transform.location

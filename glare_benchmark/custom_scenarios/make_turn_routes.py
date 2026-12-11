@@ -197,7 +197,11 @@ def main():
 
     saved, k = [], 0
     for town in [t.strip() for t in args.towns.split(',') if t.strip()]:
-        spots = find_spots(carla, load_map(carla, carla_root, town), args.count)
+        town_map = load_map(carla, carla_root, town)
+        if town_map is None:
+            print('%-9s skipped: no OpenDRIVE file under %s (Town12/13 need AdditionalMaps)' % (town, carla_root))
+            continue
+        spots = find_spots(carla, town_map, args.count)
         print('%-9s %d junction(s)' % (town, len(spots)))
         for spot in spots:
             k += 1
