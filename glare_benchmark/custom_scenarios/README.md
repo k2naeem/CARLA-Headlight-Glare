@@ -106,7 +106,7 @@ Variants are route-file parameters, no code changes needed:
 | `release_dist` | pedestrian | 30 m | the car's distance to the ego when the pedestrian appears |
 | `behind`, `ped_offset` | pedestrian | 0.5 m, `auto` (0.15 m clear of the car's side) | where they appear |
 | `speed`, `arrive_before` | pedestrian | 2.5 m/s, 0.5 s | how fast they cross; how long before impact they stop in the ego's lane |
-| `hold`, `car_speed` | pedestrian | 3 s, 9 m/s | |
+| `hold`, `car_speed` | pedestrian | 0 s (walks straight on and off the road), 9 m/s | |
 | `second_gap`, `second_dist`, `line_up` | pedestrian | 0 (none), `auto`, 0.25 | a second lit car this far behind the first; its distance to the ego at the step-out; how far across the pedestrian is when its lamp lines up with them (lower = closer behind them) |
 | `street_lights` | both | `on` | `off`: no street lights along the stretch, lit only by headlights |
 | `lead_speed`, `pass_speed` | overtake | 5, 15 m/s | |
@@ -218,6 +218,25 @@ the index's `sun_offset` says where.
 
 This scenario has not been run yet: watch the first NPC runs for where the
 pedestrian and the waiting car end up before keeping any.
+
+## Route length
+
+Only the approach before the hazard varies; the hazard starts by distance, so
+it plays out the same however long the approach. Both generators give each
+spot an estimated duration spread evenly over `--duration` (default `15,45`
+seconds, at an assumed 30 km/h) and extend the approach back along the road,
+through junctions if need be, to reach it:
+
+```bash
+python make_routes.py --duration 15,60          # spread over 15-60 s instead
+```
+
+A route can't be shorter than its hazard part: about 29 s for the
+`make_routes.py` scenarios and about 22 s for the crosswalk turns, so their
+durations start there. `index.json` records `approach_m` and `est_duration_s`
+per route, and the catalogue saves them with each kept scenario. The route's
+`heading` attribute is the hazard road's direction, which `run.py --sun` places
+the sun by, so a longer approach that bends doesn't move the sun.
 
 ## Keeping the good ones
 

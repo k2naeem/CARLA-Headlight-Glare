@@ -4,6 +4,7 @@ Run on the Ubuntu machine, from the conda env with the CARLA 0.9.15 Python API:
 
     python make_turn_routes.py                          # default towns, 3 junctions each
     python make_turn_routes.py --towns Town03,Town10HD --count 5
+    python make_turn_routes.py --duration 15,60     # route lengths spread over 15-60 s
 
 No CARLA server is needed: each town's OpenDRIVE file is read from
 $CARLA_ROOT, as make_routes.py does. A spot is a left turn at a junction:
@@ -20,9 +21,13 @@ to routes/turn_crosswalk/<id>_<variant>_<town>.xml and into routes/index.json
 They are drafts: regenerating them can change them. Watch them, then keep the
 ones you like with ../catalogue/catalogue.py, which saves them for good.
 
-The index records sun_offset, the angle from the route's starting heading to
-the road the ego turns into, so a day run's sun (run.py --sun) sits right
-behind the crosswalk as the ego comes out of the turn.
+Route length works as in make_routes.py: each junction gets an estimated
+duration spread over --duration (15-45 s by default), reached by extending the
+approach back along the road; the hazard part stays the same.
+
+The index records sun_offset, the angle from the approach road's heading (the
+route's heading attribute) to the road the ego turns into, so a day run's sun
+(run.py --sun) sits right behind the crosswalk as the ego comes out of the turn.
 """
 import argparse
 import math
@@ -30,7 +35,8 @@ import os
 import shutil
 import xml.etree.ElementTree as ET
 
-from make_routes import NIGHT, ROUTES, carla_api, load_map, oncoming_if_two_way, position, save_index
+from make_routes import (DURATION_S, NIGHT, ROUTES, approach_for, carla_api, durations, estimate_s,
+                         extend_back, load_map, oncoming_if_two_way, position, save_index, spread)
 
 FAMILY = 'turn_crosswalk'
 TOPIC = 'T01'
@@ -147,10 +153,14 @@ def find_spots(carla, town_map, count):
     return spots
 
 
-def route_xml(route_id, town, params, spot):
+def route_xml(route_id, town, params, spot, first, start_yaw):
+    """The route file, starting at `first` (spot['start'] or further back). Its heading
+    attribute is the approach road's, which run.py --sun places the sun by."""
     routes = ET.Element('routes')
-    route = ET.SubElement(routes, 'route', {'id': str(route_id), 'town': town})
+    route = ET.SubElement(routes, 'route', {'id': str(route_id), 'town': town, 'heading': '%.1f' % start_yaw})
     waypoints = ET.SubElement(route, 'waypoints')
+    if first is not spot['start']:
+        position(waypoints, 'position', first)
     for key in ('start', 'entry', 'exit', 'end'):
         position(waypoints, 'position', spot[key])
     scenarios = ET.SubElement(route, 'scenarios')
@@ -173,7 +183,11 @@ def main():
     ap.add_argument('--towns', default='Town01,Town02,Town03,Town05,Town10HD',
                     help='comma-separated towns (default %(default)s)')
     ap.add_argument('--count', type=int, default=3, help='junctions per town (default 3)')
+    ap.add_argument('--duration', default='%g,%g' % DURATION_S,
+                    help='MIN,MAX estimated route duration in seconds, spread over the junctions '
+                         '(default %(default)s)')
     args = ap.parse_args()
+    low, high = durations(args.duration)
     carla, carla_root = carla_api(args.carla)
 
     out = os.path.join(ROUTES, FAMILY)
@@ -192,18 +206,28 @@ def main():
                 spot['entry'].transform.location.x - spot['start'].transform.location.x))
             sun_offset = round(turn_of(start_yaw, spot['exit'].transform.rotation.yaw), 1)
             loc = spot['exit'].transform.location
+            # Trigger to the route end: the run to the junction, through it, and on.
+            after = TRIGGER_M + spot['entry'].transform.location.distance(loc) + AFTER_M
+            base = BEFORE_M - TRIGGER_M
+            shortest = estimate_s(base + after)
+            target = spread(k, max(low, shortest), max(high, shortest))
+            first, walked = extend_back(spot['start'], max(0.0, approach_for(target, after) - base))
+            approach = base + walked
+            duration = estimate_s(approach + after)
             for variant, (first_id, params) in VARIANTS.items():
                 route_id = first_id + k
                 name = '%d_%s_%s' % (route_id, variant, town)
                 path = os.path.join(out, name + '.xml')
-                route_xml(route_id, town, params, spot).write(path, encoding='utf-8', xml_declaration=True)
+                route_xml(route_id, town, params, spot, first if walked else spot['start'], start_yaw).write(
+                    path, encoding='utf-8', xml_declaration=True)
                 saved.append({'id': str(route_id), 'name': name, 'family': FAMILY, 'topic': TOPIC,
                               'scenario': 'GlareTurnCrosswalk', 'variant': variant, 'town': town,
                               'file': os.path.relpath(path, ROUTES), 'meet': [round(loc.x, 1), round(loc.y, 1)],
                               'junction': spot['junction'], 'signalised': spot['signalised'],
-                              'sun_offset': sun_offset})
-                print('   %s  junction %d, turn %.0f deg, crosswalk %.1f m in%s'
-                      % (name, spot['junction'], spot['turn'], spot['crossing_s'],
+                              'sun_offset': sun_offset, 'approach_m': round(approach, 1),
+                              'est_duration_s': round(duration, 1)})
+                print('   %s  junction %d, turn %.0f deg, crosswalk %.1f m in, approach %.0f m, ~%.0f s%s'
+                      % (name, spot['junction'], spot['turn'], spot['crossing_s'], approach, duration,
                          {True: ', traffic lights', False: ', no lights', None: ''}[spot['signalised']]))
 
     save_index(FAMILY, saved)

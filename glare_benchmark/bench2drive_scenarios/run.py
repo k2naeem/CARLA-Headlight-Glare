@@ -323,8 +323,12 @@ def scenario_overlay(b2d):
 
 
 def route_heading(route):
-    """World yaw, in degrees, the route sets off along: from its first
+    """World yaw, in degrees, the route sets off along: its heading attribute
+    if it has one (our generators write the hazard road's heading there, so a
+    longer approach that bends doesn't move the sun), else from its first
     waypoint to the first one at least 5 m further on."""
+    if route.get('heading') is not None:
+        return float(route.get('heading'))
     points = [(float(p.get('x')), float(p.get('y'))) for p in route.iter('position')]
     x0, y0 = points[0]
     for x, y in points[1:]:

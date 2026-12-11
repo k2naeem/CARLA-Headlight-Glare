@@ -4,6 +4,7 @@ Run on the Ubuntu machine, from the conda env with the CARLA 0.9.15 Python API:
 
     python make_routes.py                       # default towns, 2 spots each
     python make_routes.py --towns Town01,Town03 --count 3
+    python make_routes.py --duration 15,60      # spread route lengths over 15-60 s instead
 
 No CARLA server is needed: each town's OpenDRIVE file is read straight from
 $CARLA_ROOT. A spot is a straight stretch of two-way road, one lane each way,
@@ -17,6 +18,15 @@ which bench2drive_scenarios/run.py reads:
 They are drafts: regenerating them can move them. Keep the ones you like
 with ../catalogue/catalogue.py, which saves them for good.
 
+Route length: only the approach before the trigger point varies; the hazard
+itself starts by distance, so it plays out the same however long the approach.
+Each spot gets an estimated duration spread evenly over --duration (15-45 s by
+default, at an assumed 30 km/h), and its approach is extended back along the
+road (through junctions if need be) to reach it. A route can't be shorter than
+its hazard part (about 29 s for the pedestrian routes), so durations are spread
+from that, or MIN if longer, up to MAX.
+The index records approach_m and est_duration_s for each route.
+
 Every scenario parameter is written into the route file with its default, so
 a route can be tuned by editing it (see glare_popout.py for what each means).
 These routes are ours, not Bench2Drive's, so they can go in git.
@@ -24,6 +34,7 @@ These routes are ours, not Bench2Drive's, so they can go in git.
 import argparse
 import glob
 import json
+import math
 import os
 import shutil
 import sys
@@ -34,7 +45,7 @@ ROUTES = os.path.join(HERE, 'routes')
 FAMILY = 'glare_popout'
 
 PEDESTRIAN = {'distance': 90, 'car_ahead': 35, 'car_speed': 9, 'release_dist': 30, 'behind': 0.5,
-              'ped_offset': 'auto', 'adversary': 'walker', 'speed': 2.5, 'arrive_before': 0.5, 'hold': 3,
+              'ped_offset': 'auto', 'adversary': 'walker', 'speed': 2.5, 'arrive_before': 0.5, 'hold': 0,
               'beams': 'low'}
 OVERTAKE = {'distance': 60, 'lead_ahead': 50, 'lead_speed': 5, 'catch_gap': 25, 'pull_out_gap': 5,
             'swing_dist': 75, 'pass_speed': 15, 'return_gap': 3, 'pull_back': 'lead', 'follower': 'car',
@@ -72,6 +83,12 @@ AFTER_M = 90.0        # M to the route end; also room for the oncoming cars to w
                       # second car of PedestrianTwoCarsDark starts ~65 m past M)
 MAX_TURN_DEG = 8.0    # how much the road may bend over the whole stretch
 MIN_SPACING_M = 250.0 # between two spots in one town
+
+# Route length. Durations are estimates: an assumed town speed and pull-away time
+# turn seconds into metres of route.
+DURATION_S = (15.0, 45.0)   # default spread of estimated route durations
+CRUISE_MS = 8.3             # assumed driving speed, m/s (30 km/h)
+START_S = 4.0               # assumed time to pull away and reach it
 
 # Clear night: no sun, no fog or rain to soften the glare.
 NIGHT = {'cloudiness': '10.0', 'fog_density': '0.0', 'precipitation': '0.0',
@@ -176,6 +193,44 @@ def find_spots(carla, town_map, count):
     return spots
 
 
+def spread(k, low, high):
+    """The k-th value of a repeatable, evenly spread sequence over [low, high]
+    (golden-ratio steps), so a town's spots don't all get the same length."""
+    return low + (high - low) * ((k * 0.6180339887) % 1.0)
+
+
+def approach_for(duration_s, after_trigger_m):
+    """Metres of route before the trigger point for a run of about duration_s seconds."""
+    return (duration_s - START_S) * CRUISE_MS - after_trigger_m
+
+
+def estimate_s(route_m):
+    """Estimated seconds to drive route_m metres from a standstill."""
+    return START_S + route_m / CRUISE_MS
+
+
+def extend_back(wp, length, step=5.0):
+    """wp walked `length` m back along its lane, as straight as it can go where lanes
+    join (through junctions too); stops early where the lane begins.
+    Returns (waypoint, metres walked)."""
+    walked = 0.0
+    while walked < length - 0.1:
+        hop = min(step, length - walked)
+        found = wp.previous(hop)
+        if not found:
+            break
+        yaw = wp.transform.rotation.yaw
+        wp = min(found, key=lambda w: abs((w.transform.rotation.yaw - yaw + 180.0) % 360.0 - 180.0))
+        walked += hop
+    return wp, walked
+
+
+def heading(a, b):
+    """World yaw, in degrees, from waypoint a to waypoint b."""
+    la, lb = a.transform.location, b.transform.location
+    return math.degrees(math.atan2(lb.y - la.y, lb.x - la.x))
+
+
 def position(parent, tag, wp, yaw=False):
     loc = wp.transform.location
     attrs = {'x': '%.1f' % loc.x, 'y': '%.1f' % loc.y, 'z': '%.1f' % loc.z}
@@ -184,11 +239,18 @@ def position(parent, tag, wp, yaw=False):
     return ET.SubElement(parent, tag, attrs)
 
 
-def route_xml(route_id, town, scenario, params, spot):
+def route_xml(route_id, town, scenario, params, spot, first):
+    """The route file. `first` is where the route starts (spot['start'] or a
+    point further back for a longer approach). The route's heading attribute is
+    the stretch's own direction, which run.py --sun places the sun by, so a longer
+    approach that bends doesn't move the sun."""
     trigger = spot['meet'].previous(float(params['distance']))[0]
     routes = ET.Element('routes')
-    route = ET.SubElement(routes, 'route', {'id': str(route_id), 'town': town})
+    route = ET.SubElement(routes, 'route', {'id': str(route_id), 'town': town,
+                                            'heading': '%.1f' % heading(spot['start'], spot['meet'])})
     waypoints = ET.SubElement(route, 'waypoints')
+    if first is not spot['start']:
+        position(waypoints, 'position', first)
     for key in ('start', 'meet', 'end'):
         position(waypoints, 'position', spot[key])
     scenarios = ET.SubElement(route, 'scenarios')
@@ -204,13 +266,28 @@ def route_xml(route_id, town, scenario, params, spot):
     return ET.ElementTree(routes)
 
 
+def durations(text):
+    """'15,45' -> (15.0, 45.0)."""
+    try:
+        low, high = (float(v) for v in text.split(','))
+    except ValueError:
+        sys.exit('--duration takes MIN,MAX in seconds, like 15,45 (got %r)' % text)
+    if not 0 < low <= high:
+        sys.exit('--duration needs 0 < MIN <= MAX (got %r)' % text)
+    return low, high
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('--carla', help='CARLA 0.9.15 folder (default $CARLA_ROOT)')
     ap.add_argument('--towns', default='Town01,Town02,Town03,Town05,Town10HD',
                     help='comma-separated towns (default %(default)s)')
     ap.add_argument('--count', type=int, default=2, help='spots per town (default 2)')
+    ap.add_argument('--duration', default='%g,%g' % DURATION_S,
+                    help='MIN,MAX estimated route duration in seconds, spread over the spots '
+                         '(default %(default)s)')
     args = ap.parse_args()
+    low, high = durations(args.duration)
 
     carla, carla_root = carla_api(args.carla)
 
@@ -230,15 +307,24 @@ def main():
                 route_id = first_id + k
                 name = '%d_%s_%s' % (route_id, variant, town)
                 path = os.path.join(out, name + '.xml')
-                route_xml(route_id, town, scenario, params, spot).write(
+                distance = float(params['distance'])
+                base = BEFORE_M - distance                     # spot start to the trigger point
+                shortest = estimate_s(base + distance + AFTER_M)
+                target = spread(k, max(low, shortest), max(high, shortest))
+                extra = max(0.0, approach_for(target, distance + AFTER_M) - base)
+                first, walked = extend_back(spot['start'], extra)
+                approach = base + walked
+                duration = estimate_s(approach + distance + AFTER_M)
+                route_xml(route_id, town, scenario, params, spot, first if walked else spot['start']).write(
                     path, encoding='utf-8', xml_declaration=True)
                 topic = next(t for prefix, t in TOPIC.items() if variant.startswith(prefix))
                 saved.append({'id': str(route_id), 'name': name, 'family': FAMILY, 'scenario': scenario,
                               'variant': variant, 'topic': topic, 'sun_offset': 0.0,
                               'town': town, 'file': os.path.relpath(path, ROUTES),
-                              'meet': [round(meet.x, 1), round(meet.y, 1)], 'sidewalk': spot['sidewalk']})
-                print('   %s  M at (%.0f, %.0f)%s' % (name, meet.x, meet.y,
-                                                       '' if spot['sidewalk'] else '  no sidewalk'))
+                              'meet': [round(meet.x, 1), round(meet.y, 1)], 'sidewalk': spot['sidewalk'],
+                              'approach_m': round(approach, 1), 'est_duration_s': round(duration, 1)})
+                print('   %s  M at (%.0f, %.0f), approach %.0f m, ~%.0f s%s'
+                      % (name, meet.x, meet.y, approach, duration, '' if spot['sidewalk'] else '  no sidewalk'))
 
     save_index(FAMILY, saved)
     if not saved:

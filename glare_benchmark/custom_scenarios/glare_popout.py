@@ -566,7 +566,9 @@ class GlarePedestrianPopOut(_GlareScenario):
         adversary      'walker' or 'bicycle' (walker)
         speed          the adversary's speed, m/s (2.5 walker, a brisk jog; 3.5 bicycle)
         arrive_before  seconds before the ego would reach it that it stops in the ego's lane (0.5)
-        hold           seconds a walker stands in the ego's lane before walking on (3)
+        hold           seconds a walker stands in the ego's lane before walking on (0: it
+                       keeps walking across and off the road, so an ego that has stopped
+                       for it can drive on without it still standing in front)
         second_gap     a second lit car this far behind the first at the start, m (0 = none)
         second_dist    its distance to the ego when the adversary steps out, m ('auto':
                        where its inner lamp lines up with the adversary at line_up)
@@ -586,7 +588,7 @@ class GlarePedestrianPopOut(_GlareScenario):
         self._kind = get_value_parameter(config, 'adversary', str, 'walker')
         self._speed = get_value_parameter(config, 'speed', float, 2.5 if self._kind == 'walker' else 3.5)
         self._arrive_before = get_value_parameter(config, 'arrive_before', float, 0.5)
-        self._hold = get_value_parameter(config, 'hold', float, 3.0)
+        self._hold = get_value_parameter(config, 'hold', float, 0.0)
         self._second_gap = get_value_parameter(config, 'second_gap', float, 0.0)
         self._second_dist = get_value_parameter(config, 'second_dist', str, 'auto')
         self._line_up = min(max(get_value_parameter(config, 'line_up', float, 0.25), 0.0), 0.9)
@@ -719,8 +721,9 @@ class GlarePedestrianPopOut(_GlareScenario):
         popout.add_child(LogEvent('popout_in_lane', self._state))
         if self._kind == 'bicycle':      # a cyclist rides on across
             popout.add_child(KeepVelocity(self._adversary, self._speed, force_speed=True, distance=off_road))
-        else:                            # a walker stands in the ego's lane, then walks off the road
-            popout.add_child(Idle(self._hold))
+        else:                            # a walker walks on off the road, after standing `hold` s in the lane
+            if self._hold > 0:
+                popout.add_child(Idle(self._hold))
             popout.add_child(KeepVelocity(self._adversary, self._speed, distance=off_road))
         popout.add_child(LogEvent('popout_clear', self._state))
         popout.add_child(DriveDistance(ego, 40.0))

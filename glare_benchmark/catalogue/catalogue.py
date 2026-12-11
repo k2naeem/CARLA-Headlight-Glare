@@ -173,14 +173,14 @@ def split_id(sid):
 
 
 def write_table(saved):
-    fields = ['id', 'status', 'topic', 'town', 'variant', 'split', 'conditions', 'seed', 'tags', 'note',
+    fields = ['id', 'status', 'topic', 'town', 'variant', 'est_duration_s', 'split', 'conditions', 'seed', 'tags', 'note',
               'draft', 'kept', 'commit', 'replaces', 'retired_reason']
     with open(TABLE, 'w', newline='', encoding='utf-8') as fh:
         w = csv.DictWriter(fh, fieldnames=fields)
         w.writeheader()
         for s in saved:
             w.writerow({'id': s['id'], 'status': s['status'], 'topic': s['topic'], 'town': s['town'],
-                        'variant': s['variant'], 'split': s['split'], 'conditions': ' '.join(s['conditions']),
+                        'variant': s['variant'], 'est_duration_s': s.get('est_duration_s') or '', 'split': s['split'], 'conditions': ' '.join(s['conditions']),
                         'seed': s['seed'], 'tags': ' '.join(s['tags']), 'note': s.get('note', ''),
                         'draft': s['source']['draft_name'], 'kept': s['kept'],
                         'commit': (s.get('commit') or '')[:10], 'replaces': s.get('replaces') or '',
@@ -281,6 +281,7 @@ def cmd_keep(args):
         'topic': topic, 'topic_name': TOPICS[topic][0], 'pass': TOPICS[topic][2],
         'town': draft['town'], 'scenario': scenario, 'variant': draft.get('variant', scenario),
         'params': params, 'seed': args.seed,
+        'approach_m': draft.get('approach_m'), 'est_duration_s': draft.get('est_duration_s'),
         'conditions': {c: all_conditions[c] for c in wanted},
         'split': args.split or ('test' if draft['town'] in TEST_TOWNS else 'train'),
         'tags': tags_for(draft, params) + (args.tag or []),
