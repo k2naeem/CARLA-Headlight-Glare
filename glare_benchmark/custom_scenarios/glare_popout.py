@@ -98,6 +98,11 @@ ROLE = 'scenario no lights'
 # The same, marking the vehicle the glare agent labels (hazard_glare.jsonl).
 HAZARD_ROLE = 'scenario no lights hazard'
 CAR_MODEL = 'vehicle.lincoln.mkz_2017'   # the oncoming model of carla_script_closed_loop.py
+# Roadside objects a pedestrian can wait behind (source="prop"), tried in this order
+# after the one the route asks for.
+PROPS = ('static.prop.busstop', 'static.prop.advertisement', 'static.prop.kiosk_01', 'static.prop.container')
+YIELD_GAP_M = 2.5    # a yielding car stops with its front this far beyond the crossing line
+YIELD_DECEL = 3.0    # and slows to it at this many m/s^2
 BICYCLE_MODEL = 'vehicle.diamondback.century'
 # BackgroundActivity keeps this many of its cars ahead of the ego in its lane;
 # our scenarios set it to 0 while they run and put it back after.
@@ -217,6 +222,31 @@ class OncomingCar(AtomicBehavior):
         return py_trees.common.Status.RUNNING
 
 
+class YieldingCar(OncomingCar):
+    """An oncoming car that stops to let a pedestrian cross: it slows at YIELD_DECEL
+    and stands, lights on, with its centre at road position `stop_s` (`s_of` gives
+    a location's road position; the car drives toward decreasing s)."""
+
+    def __init__(self, actor, plan, speed, lights, s_of, stop_s, name='YieldingCar'):
+        super().__init__(actor, plan, speed, lights, name)
+        self._s_of = s_of
+        self._stop_s = stop_s
+        self._stopped = False
+
+    def update(self):
+        self._actor.set_light_state(carla.VehicleLightState(self._lights))
+        left = self._s_of(CarlaDataProvider.get_location(self._actor)) - self._stop_s
+        if self._stopped or left <= 0.3:
+            if not self._stopped:
+                self._stopped = True
+                log_event('car_yielding', left_m=round(left, 1))
+            self._actor.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0, hand_brake=True))
+            return py_trees.common.Status.RUNNING
+        self._planner.set_speed(min(self._speed, math.sqrt(2.0 * YIELD_DECEL * max(left, 0.0))) * 3.6)
+        self._actor.apply_control(self._planner.run_step())
+        return py_trees.common.Status.RUNNING
+
+
 class TimedOncomingCar(OncomingCar):
     """An OncomingCar timed to be `target_dist()` metres from the ego at a moment.
 
@@ -291,9 +321,10 @@ class StepIntoPath(AtomicBehavior):
     arrival: a walker standing still, a bicycle still riding.
     """
 
-    def __init__(self, actor, ego, s_of, distance, speed, arrive_before, max_wait=8.0,
+    def __init__(self, actor, ego, s_of, distance, speed, arrive_before, max_wait=8.0, ready=None,
                  name='StepIntoPath'):
         super().__init__(name, actor)
+        self._ready = ready          # optional: no setting off until ready() is true
         self._ego = ego
         self._s_of = s_of
         self._distance = distance
@@ -338,6 +369,8 @@ class StepIntoPath(AtomicBehavior):
     def update(self):
         location = CarlaDataProvider.get_location(self._actor)
         if self._origin is None:
+            if self._ready is not None and not self._ready():
+                return py_trees.common.Status.RUNNING
             ttc, gap, ego_speed = self._ego_time_to_reach()
             waited = GameTime.get_time() - self._start
             if ttc > self._distance / self._speed + self._arrive_before and waited < self._max_wait:
@@ -563,7 +596,20 @@ class GlarePedestrianPopOut(_GlareScenario):
         behind         how far behind the car's rear bumper it appears, m (0.5)
         ped_offset     how far past the centre line, toward the car, it appears, m
                        ('auto': 0.15 m clear of the car's flank)
-        adversary      'walker' or 'bicycle' (walker)
+        adversary      'walker', 'bicycle' or 'none' (walker). 'none': only the glare car,
+                       no hazard (a control)
+        walker         the walker model: 'adult', 'child' (one picked by the spot, so a
+                       draft always gets the same), '*' (any) or a blueprint id (*)
+        source         where the adversary comes from (car):
+                       'car'   just behind the moving oncoming car, by its flank
+                       'kerb'  the far kerb: the oncoming car stops to let them cross,
+                               and they cross both lanes in front of its headlights
+                       'prop'  as 'kerb', from behind a roadside object on the far kerb
+        cross_at       where a 'kerb' or 'prop' adversary crosses, m past M (0)
+        prop           the object for source="prop" (static.prop.busstop; others in
+                       PROPS are tried if it can't be placed)
+        cross          'yes', or 'no' for a control twin: it shows itself the same way
+                       but walks back to the far side ('car') or stays at the kerb
         speed          the adversary's speed, m/s (2.5 walker, a brisk jog; 3.5 bicycle)
         arrive_before  seconds before the ego would reach it that it stops in the ego's lane (0.5)
         hold           seconds a walker stands in the ego's lane before walking on (0: it
@@ -586,14 +632,26 @@ class GlarePedestrianPopOut(_GlareScenario):
         self._behind = get_value_parameter(config, 'behind', float, 0.5)
         self._ped_offset = get_value_parameter(config, 'ped_offset', str, 'auto')
         self._kind = get_value_parameter(config, 'adversary', str, 'walker')
+        self._walker = get_value_parameter(config, 'walker', str, '*')
+        self._source = get_value_parameter(config, 'source', str, 'car')
+        self._prop_model = get_value_parameter(config, 'prop', str, PROPS[0])
+        self._cross_at = get_value_parameter(config, 'cross_at', float, 0.0)
+        self._cross = get_value_parameter(config, 'cross', str, 'yes')
         self._speed = get_value_parameter(config, 'speed', float, 2.5 if self._kind == 'walker' else 3.5)
         self._arrive_before = get_value_parameter(config, 'arrive_before', float, 0.5)
         self._hold = get_value_parameter(config, 'hold', float, 0.0)
         self._second_gap = get_value_parameter(config, 'second_gap', float, 0.0)
         self._second_dist = get_value_parameter(config, 'second_dist', str, 'auto')
         self._line_up = min(max(get_value_parameter(config, 'line_up', float, 0.25), 0.0), 0.9)
-        if self._kind not in ('walker', 'bicycle'):
-            raise ValueError("'adversary' must be 'walker' or 'bicycle', not %r" % self._kind)
+        if self._kind not in ('walker', 'bicycle', 'none'):
+            raise ValueError("'adversary' must be 'walker', 'bicycle' or 'none', not %r" % self._kind)
+        if self._source not in ('car', 'kerb', 'prop'):
+            raise ValueError("'source' must be 'car', 'kerb' or 'prop', not %r" % self._source)
+        if self._cross not in ('yes', 'no'):
+            raise ValueError("'cross' must be 'yes' or 'no', not %r" % self._cross)
+        if self._source != 'car' and self._second_gap > 0:
+            raise ValueError("a second car (second_gap) goes with source='car' only")
+        self._prop = self._adversary = None
         super().__init__('GlarePedestrianPopOut', world, ego_vehicles, config, debug_mode,
                          criteria_enable, timeout)
 
@@ -605,15 +663,89 @@ class GlarePedestrianPopOut(_GlareScenario):
         flank = to_line + self._oncoming_wp.lane_width / 2.0 - self._car.bounding_box.extent.y
         return max(flank - 0.15, to_line)
 
+    def _far_edge(self):
+        """Metres left of the ego lane's centre to the far edge of the oncoming lane."""
+        return self._meet_wp.lane_width / 2.0 + self._oncoming_wp.lane_width
+
+    def _walk_dist(self):
+        """How far the adversary moves when it sets off."""
+        start = self._start_left()
+        if self._source == 'car':
+            return start if self._cross == 'yes' else self._far_edge() - start + 1.0   # back off the road
+        return start if self._cross == 'yes' else max(start - self._far_edge() - 0.3, 0.5)  # to the kerb edge
+
+    def _start_left(self):
+        """Where the adversary starts, in metres left of the ego lane's centre."""
+        if self._source == 'car':
+            return self._lateral()
+        if self._source == 'prop':
+            return self._prop_left
+        return self._far_edge() + 1.0
+
     def _place(self, car_location):
-        """Where the adversary appears, given the car's location: behind it, facing the ego's lane."""
-        s = self._s(car_location) + self._car.bounding_box.extent.x + self._behind
+        """Where the adversary appears, facing the way it will walk: just behind
+        the moving car (source car), given the car's location; else on the far
+        kerb at cross_at, just past the far end of the prop with source prop, so
+        the prop hides it from the ego."""
+        if self._source == 'car':
+            s = self._s(car_location) + self._car.bounding_box.extent.x + self._behind
+        else:
+            s = self._cross_at
+        left = self._start_left()
         lane = along(self._meet_wp, s).transform              # the ego's lane, beside that spot
-        right = lane.get_right_vector()                       # from the car's side into the ego's lane
-        left = self._lateral()
+        right = lane.get_right_vector()                       # from the far side into the ego's lane
         location = carla.Location(x=lane.location.x - right.x * left, y=lane.location.y - right.y * left,
                                   z=lane.location.z + (1.0 if self._kind == 'walker' else 0.3))
-        return carla.Transform(location, carla.Rotation(yaw=math.degrees(math.atan2(right.y, right.x))))
+        yaw = math.degrees(math.atan2(right.y, right.x))
+        if self._source == 'car' and self._cross == 'no':
+            yaw += 180.0                                      # walks back, away from the ego's lane
+        return carla.Transform(location, carla.Rotation(yaw=yaw))
+
+    def _stop_s(self):
+        """Where a yielding car's centre stands: its front YIELD_GAP_M beyond the crossing line."""
+        return self._cross_at + YIELD_GAP_M + self._car.bounding_box.extent.x
+
+    def _spawn_prop(self):
+        """The roadside object on the far kerb, just on the ego's side of the crossing
+        line, so the adversary waiting just past its far end is hidden from the ego."""
+        def at(depth, left):
+            lane = along(self._meet_wp, self._cross_at - depth).transform
+            right = lane.get_right_vector()
+            return carla.Transform(
+                carla.Location(x=lane.location.x - right.x * left, y=lane.location.y - right.y * left,
+                               z=lane.location.z + 0.1),
+                carla.Rotation(yaw=lane.rotation.yaw))
+
+        for model in [self._prop_model] + [m for m in PROPS if m != self._prop_model]:
+            for left in (self._far_edge() + 1.5, self._far_edge() + 2.5, self._far_edge() + 3.5):
+                prop = CarlaDataProvider.request_new_actor(model, at(4.0, left), rolename=ROLE)
+                if prop is None:
+                    continue
+                # Now its size is known: its far end 0.6 m short of the crossing line.
+                extent = prop.bounding_box.extent
+                depth = max(extent.x, extent.y) + 0.6
+                prop.set_simulate_physics(False)
+                prop.set_transform(at(depth, left))
+                self._prop, self._prop_left = prop, left
+                self.other_actors.append(prop)
+                log_event('prop_placed', model=model, left_m=left, centre_before_crossing_m=round(depth, 1))
+                return
+        raise ValueError('could not place a roadside object near s=%.0f m' % self._cross_at)
+
+    def _walker_model(self):
+        """The walker blueprint: an adult or child one picked by the spot, so every
+        run of a draft gets the same person."""
+        if self._walker in ('*', 'any'):
+            return 'walker.pedestrian.*'
+        if self._walker.startswith('walker.'):
+            return self._walker
+        library = CarlaDataProvider.get_world().get_blueprint_library().filter('walker.pedestrian.*')
+        fits = sorted(bp.id for bp in library
+                      if bp.has_attribute('age') and bp.get_attribute('age').as_str() == self._walker)
+        if not fits:
+            return 'walker.pedestrian.*'
+        loc = self._meet_wp.transform.location
+        return fits[int(abs(loc.x) + abs(loc.y)) % len(fits)]
 
     def _initialize_actors(self, config):
         self._car, self._car_s = self._spawn_car(self._car_ahead, CAR_MODEL)
@@ -622,10 +754,15 @@ class GlarePedestrianPopOut(_GlareScenario):
             behind = self._car_s + 2 * self._car.bounding_box.extent.x + self._second_gap
             self._second, self._second_s = self._spawn_car(behind, CAR_MODEL)
             self.other_actors.append(self._second)
+        self.other_actors.append(self._car)
+        if self._kind == 'none':
+            return
+        if self._source == 'prop':
+            self._spawn_prop()
         # Spawn the adversary once at a spot like the one it will appear at, to
         # check it can stand there, then hide it until the release.
         first = self._place(self._oncoming_at(-self._release_dist).transform.location)
-        model = 'walker.pedestrian.*' if self._kind == 'walker' else BICYCLE_MODEL
+        model = self._walker_model() if self._kind == 'walker' else BICYCLE_MODEL
         adversary = CarlaDataProvider.request_new_actor(model, first, rolename=ROLE)
         if adversary is None:
             raise ValueError('could not spawn the %s at %s' % (self._kind, first.location))
@@ -644,7 +781,7 @@ class GlarePedestrianPopOut(_GlareScenario):
             adversary.set_transform(carla.Transform(first.location + carla.Location(z=-200), first.rotation))
         adversary.set_simulate_physics(False)
         self._adversary = adversary
-        self.other_actors += [self._adversary, self._car]
+        self.other_actors.append(self._adversary)
 
     def _second_mark(self):
         """How far from the ego the second car should be as the adversary steps out.
@@ -674,10 +811,10 @@ class GlarePedestrianPopOut(_GlareScenario):
     def _state(self):
         ego = CarlaDataProvider.get_location(self.ego_vehicles[0])
         car = CarlaDataProvider.get_location(self._car)
-        adversary = CarlaDataProvider.get_location(self._adversary)
         state = {'car_to_ego_m': round(car.distance(ego), 1),
-                 'adversary_to_ego_m': round(adversary.distance(ego), 1),
                  'ego_speed_ms': round(CarlaDataProvider.get_velocity(self.ego_vehicles[0]), 1)}
+        if self._adversary is not None:
+            state['adversary_to_ego_m'] = round(CarlaDataProvider.get_location(self._adversary).distance(ego), 1)
         if self._second is not None:
             state['second_car_to_ego_m'] = round(CarlaDataProvider.get_location(self._second).distance(ego), 1)
         return state
@@ -693,11 +830,33 @@ class GlarePedestrianPopOut(_GlareScenario):
 
         main = py_trees.composites.Parallel(policy=py_trees.common.ParallelPolicy.SUCCESS_ON_ONE,
                                             name='PopOutOfGlare')
-        main.add_child(OncomingCar(self._car, self._car_plan(self._car_s), self._car_speed, self._lights))
+        if self._source != 'car':
+            main.add_child(YieldingCar(self._car, self._car_plan(self._car_s), self._car_speed, self._lights,
+                                       self._s, self._stop_s()))
+        else:
+            main.add_child(OncomingCar(self._car, self._car_plan(self._car_s), self._car_speed, self._lights))
         self._add_street_lights(main)
 
-        # Hidden until the car is close; walkers are kept under the ego meanwhile.
-        release = InTriggerDistanceToVehicle(self._car, ego, self._release_dist)
+        if self._kind == 'none':
+            # A control: the glare car (and a second, if any) passes and nothing steps out.
+            if self._second is not None:
+                main.add_child(OncomingCar(self._second, self._car_plan(self._second_s), self._car_speed,
+                                           self._lights))
+            only_car = py_trees.composites.Sequence(name='GlareOnly')
+            only_car.add_child(InTriggerDistanceToVehicle(self._car, ego, self._release_dist))
+            only_car.add_child(LogEvent('popout_start', self._state))
+            only_car.add_child(DriveDistance(ego, 60.0))
+            main.add_child(only_car)
+            root.add_child(main)
+            return self._finish(root)
+
+        # Hidden until the car is close (source car), or until the ego is 80 m
+        # away (kerb, prop: far and dark enough not to be seen appearing);
+        # walkers are kept under the ego meanwhile.
+        if self._source != 'car':
+            release = InTriggerDistanceToLocation(ego, self._place(None).location, 80.0)
+        else:
+            release = InTriggerDistanceToVehicle(self._car, ego, self._release_dist)
         if self.route_mode and self._kind == 'walker':
             wait = py_trees.composites.Parallel(policy=py_trees.common.ParallelPolicy.SUCCESS_ON_ONE,
                                                 name='WaitForCar')
@@ -705,9 +864,14 @@ class GlarePedestrianPopOut(_GlareScenario):
             wait.add_child(release)
             release = wait
 
-        to_centre = self._lateral()
         off_road = self._meet_wp.lane_width / 2.0 + 2.0
-        step = StepIntoPath(self._adversary, ego, self._s, to_centre, self._speed, self._arrive_before)
+        ready = None
+        if self._source != 'car':
+            # Set off only once the yielding car stands, so it's never in their way.
+            def ready():
+                return CarlaDataProvider.get_velocity(self._car) < 0.3
+        step = StepIntoPath(self._adversary, ego, self._s, self._walk_dist(), self._speed, self._arrive_before,
+                            ready=ready)
         if self._second is not None:
             # Timed to be second_dist from the ego as the adversary steps out:
             # from there its lamps line up with the adversary mid-crossing.
@@ -718,25 +882,30 @@ class GlarePedestrianPopOut(_GlareScenario):
         popout.add_child(PlaceBehindCar(self._adversary, self._car, self._place))
         popout.add_child(LogEvent('popout_start', self._state))
         popout.add_child(step)
-        popout.add_child(LogEvent('popout_in_lane', self._state))
-        if self._kind == 'bicycle':      # a cyclist rides on across
-            popout.add_child(KeepVelocity(self._adversary, self._speed, force_speed=True, distance=off_road))
-        else:                            # a walker walks on off the road, after standing `hold` s in the lane
-            if self._hold > 0:
-                popout.add_child(Idle(self._hold))
-            popout.add_child(KeepVelocity(self._adversary, self._speed, distance=off_road))
-        popout.add_child(LogEvent('popout_clear', self._state))
+        if self._cross == 'no':          # a control twin: shows itself, never enters the ego's lane
+            popout.add_child(LogEvent('popout_stayed', self._state))
+        else:
+            popout.add_child(LogEvent('popout_in_lane', self._state))
+            if self._kind == 'bicycle':  # a cyclist rides on across
+                popout.add_child(KeepVelocity(self._adversary, self._speed, force_speed=True, distance=off_road))
+            else:                        # a walker walks on off the road, after standing `hold` s in the lane
+                if self._hold > 0:
+                    popout.add_child(Idle(self._hold))
+                popout.add_child(KeepVelocity(self._adversary, self._speed, distance=off_road))
+            popout.add_child(LogEvent('popout_clear', self._state))
         popout.add_child(DriveDistance(ego, 40.0))
         main.add_child(popout)
         root.add_child(main)
+        return self._finish(root)
 
+    def _finish(self, root):
+        """Hand the road back to the background traffic and remove the scenario's actors."""
         if self.route_mode:
             root.add_child(ChangeOppositeBehavior(active=True))
             root.add_child(ChangeRoadBehavior(num_front_vehicles=BA_FRONT_VEHICLES))
-        root.add_child(ActorDestroy(self._adversary))
-        root.add_child(ActorDestroy(self._car))
-        if self._second is not None:
-            root.add_child(ActorDestroy(self._second))
+        for actor in (self._adversary, self._prop, self._car, self._second):
+            if actor is not None:
+                root.add_child(ActorDestroy(actor))
         return root
 
 

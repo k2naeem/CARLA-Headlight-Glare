@@ -102,7 +102,12 @@ Variants are route-file parameters, no code changes needed:
 
 | Parameter | Scenario | Default | Other values |
 | --- | --- | --- | --- |
-| `adversary` | pedestrian | `walker` | `bicycle` (rides straight across) |
+| `adversary` | pedestrian | `walker` | `bicycle` (rides straight across), `none` (only the glare car: a control) |
+| `source` | pedestrian | `car` (just behind the moving oncoming car) | `kerb`: the oncoming car stops to let them cross from the far kerb, in front of its headlights; `prop`: the same from behind a roadside object |
+| `cross_at` | pedestrian | 0 | where a `kerb` or `prop` pedestrian crosses, m past the meeting point |
+| `prop` | pedestrian | `static.prop.busstop` | any static prop; the others in `PROPS` are tried if it can't be placed |
+| `cross` | pedestrian | `yes` | `no`: a control twin; shows itself the same way, then walks back (`car`) or stays at the kerb |
+| `walker` | pedestrian | `*` (any) | `adult`, `child` (one picked by the spot), or a blueprint id |
 | `release_dist` | pedestrian | 30 m | the car's distance to the ego when the pedestrian appears |
 | `behind`, `ped_offset` | pedestrian | 0.5 m, `auto` (0.15 m clear of the car's side) | where they appear |
 | `speed`, `arrive_before` | pedestrian | 2.5 m/s, 0.5 s | how fast they cross; how long before impact they stop in the ego's lane |
@@ -152,6 +157,42 @@ follows the meeting point, since their cars start ~85 m past it):
 | 96001+ | `OvertakeHeadOnMoto` | the same with a motorcycle |
 | 97001+ | `OvertakeHeadOnDark` | `OvertakeHeadOn` with the street lights off |
 | 98001+ | `OvertakeHeadOnMotoDark` | `OvertakeHeadOnMoto` with the street lights off |
+| 81001+ | `PedestrianPropDark` | an oncoming car stops to let the pedestrian cross; they come out from behind a roadside object (bus stop, advert, kiosk) on the far kerb and cross both lanes in front of its headlights; street lights off |
+| 82001+ | `PedestrianPropLit` | the same under the street lights |
+| 86001+ | `PedestrianKerbDark` | as 81 from the open kerb, with no object |
+| 83001+ | `PedestrianNoCrossDark` | control: appears beside the car as in 91, then walks back off the far side |
+| 84001+ | `PedestrianPropNoCrossDark` | control: as 81 (the car stops too), but they stay at the kerb |
+| 87001+ | `PedestrianKerbNoCrossDark` | control: as 86, but they stay at the kerb |
+| 85001+ | `PedestrianGlareOnlyDark` | control: only the glare car, nobody on the road |
+| 88001+ | `PedestrianTwoCarsGlareOnlyDark` | control: the two cars of 94, nobody on the road |
+
+**Glare hides every hazard.** In 94, 81, 82 and 86 the pedestrian steps out in
+front of lit headlamps (the second car's, or the stopped car's), which also
+light them in the clean frame. 91 and 93 differ: their one car hides the
+pedestrian only while they wait, and it is beside the ego by the time they step
+out, so at a spot with no street lights darkness hides them as much as glare
+does. Leave 91 and 93 out of the hazard set (`--variants`), and keep a hazard
+draft only if `python run.py summarize` shows glare hiding the pedestrian
+(its `hidden` column, which counts only steps they stand out in the clean frame
+and not once glared).
+
+**No setup gives the hazard away.** A pedestrian doesn't always step out
+beside a car, and a glare car, a car stopping, two cars or a person by the road
+doesn't always mean one will: each setup has a control twin with no hazard.
+The controls are tagged `control` in the catalogue and scored apart from the
+hazards. Each spot gets one control, in turn (`--all-controls` for every one at
+every spot). Every spot's pedestrian variants share one walker, a child at
+every fourth spot and an adult otherwise, and its object variants one object.
+A street-lit variant (93, 82) is only lit where the map has street lights near
+the spot: its run logs `"lights": 0` in `scenario_events.jsonl` where there are
+none, and is then the same as the dark one.
+
+`--variants` makes only some of them, by name or by the first two digits of
+their ids:
+
+```bash
+python make_routes.py --towns Town01,Town12,Town13 --count 12 --variants 94,81,86,83,84,85,87,88
+```
 
 Then, from `../bench2drive_scenarios`:
 

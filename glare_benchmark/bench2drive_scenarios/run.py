@@ -548,14 +548,16 @@ def summarize_run(run_dir, root):
         row[cam] = sum(1 for e in log if e['camera'] == cam and e['glaring_headlights'] > 0)
     row['missing'] = sum(1 for e in log if e.get('aux_missing'))
 
-    # Steps with a pedestrian or cyclist in CAM_FRONT, and those the glare hides.
+    # Steps a pedestrian or cyclist stands out in the clean CAM_FRONT, and those the
+    # glare hides: as for hazards below, darkness alone doesn't count as glare.
     row['road_user_steps'] = row['road_user_hidden'] = 0
     users = os.path.join(run_dir, 'road_user_glare.jsonl')
     if os.path.exists(users):
         with open(users, encoding='utf-8') as fh:
             labels = [json.loads(line) for line in fh if line.strip()]
-        row['road_user_steps'] = len(labels)
-        row['road_user_hidden'] = sum(1 for e in labels if e['hidden'])
+        visible = [e for e in labels if e.get('visible_clean', True)]
+        row['road_user_steps'] = len(visible)
+        row['road_user_hidden'] = sum(1 for e in visible if e.get('glare_occluded', e['hidden']))
 
     # Steps a hazard vehicle is in view of CAM_FRONT, and those the glare hides.
     row['hazard_steps'] = row['hazard_hidden'] = 0

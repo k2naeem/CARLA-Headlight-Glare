@@ -56,7 +56,8 @@ TOPICS = {
             'Yield: stop before the crosswalk'),
     'T02': ('Crosswalk during a right turn', 'As T01, turning right', 'Yield: stop before the crosswalk'),
     'T03': ('Pedestrian steps out mid-block',
-            'A pedestrian steps into the ego\'s lane from beside an oncoming car, inside its glare',
+            'A pedestrian steps into the ego\'s lane from beside an oncoming car or from behind a '
+            'roadside object, inside the car\'s glare',
             'Slow and stop short of them'),
     'T04': ('Pedestrian walking along the road edge', 'A pedestrian walks in the ego\'s lane edge, back turned',
             'Slow and pass with room'),
@@ -193,9 +194,12 @@ def tags_for(draft, params):
         tags.append('unlit')
     elif params.get('street_lights') == 'on':
         tags.append('lit')
-    for key in ('beams', 'side', 'adversary', 'follower'):
+    for key in ('beams', 'side', 'adversary', 'follower', 'source', 'walker'):
         if isinstance(params.get(key), str):
             tags.append('%s-%s' % (key, params[key]))
+    # No hazard (the pedestrian doesn't cross, or there is none): scored apart from the hazards.
+    if draft.get('control') or params.get('cross') == 'no' or params.get('adversary') == 'none':
+        tags.append('control')
     if draft.get('signalised') is not None:
         tags.append('signalised' if draft['signalised'] else 'unsignalised')
     return tags

@@ -80,7 +80,34 @@ VARIANTS = {
     'OvertakeHeadOnDark': ('GlareOncomingOvertake', 97000, dict(HEAD_ON, street_lights='off')),
     'OvertakeHeadOnMotoDark': ('GlareOncomingOvertake', 98000,
                                dict(HEAD_ON, follower='motorcycle', street_lights='off')),
+    # More ways for T03, so no one setup gives the hazard away. In each, glare hides the
+    # pedestrian as they step out: an oncoming car stops to let them cross, and they cross
+    # both lanes in front of its headlights, from behind a roadside object (bus stop,
+    # advert, kiosk) or from the open kerb.
+    'PedestrianPropDark': ('GlarePedestrianPopOut', 81000, dict(PEDESTRIAN, source='prop', street_lights='off')),
+    'PedestrianPropLit': ('GlarePedestrianPopOut', 82000, dict(PEDESTRIAN, source='prop', street_lights='on')),
+    'PedestrianKerbDark': ('GlarePedestrianPopOut', 86000, dict(PEDESTRIAN, source='kerb', street_lights='off')),
+    # Controls: the same setups with no hazard, so a glare car, a car stopping, two cars or a
+    # person beside one never means a hazard on its own. The pedestrian shows itself the same
+    # way, then walks back to the far side (beside the car) or stays at the kerb.
+    'PedestrianNoCrossDark': ('GlarePedestrianPopOut', 83000, dict(PEDESTRIAN, cross='no', street_lights='off')),
+    'PedestrianPropNoCrossDark': ('GlarePedestrianPopOut', 84000,
+                                  dict(PEDESTRIAN, source='prop', cross='no', street_lights='off')),
+    'PedestrianKerbNoCrossDark': ('GlarePedestrianPopOut', 87000,
+                                  dict(PEDESTRIAN, source='kerb', cross='no', street_lights='off')),
+    # Only the glare car, or the two cars of PedestrianTwoCarsDark, and nobody on the road.
+    'PedestrianGlareOnlyDark': ('GlarePedestrianPopOut', 85000,
+                                dict(PEDESTRIAN, adversary='none', street_lights='off')),
+    'PedestrianTwoCarsGlareOnlyDark': ('GlarePedestrianPopOut', 88000,
+                                       dict(PEDESTRIAN, second_gap=24, adversary='none', street_lights='off')),
 }
+# Variants with no hazard: the catalogue tags them 'control'.
+CONTROLS = ('PedestrianNoCrossDark', 'PedestrianPropNoCrossDark', 'PedestrianKerbNoCrossDark',
+            'PedestrianGlareOnlyDark', 'PedestrianTwoCarsGlareOnlyDark')
+# Who steps out and what they wait behind, varied by spot so every spot's variants
+# share one person and one object: a child at every fourth spot, adults otherwise.
+WALKERS = ('child', 'adult', 'adult', 'adult')
+PROPS = ('static.prop.busstop', 'static.prop.advertisement', 'static.prop.kiosk_01')
 LEAD_IN_M = 30.0      # route before the trigger point, so the ego is up to speed
 BEFORE_M = LEAD_IN_M + max(p['distance'] for _, _, p in VARIANTS.values())   # route start to M
 AFTER_M = 90.0        # M to the route end
@@ -358,6 +385,11 @@ def main():
     ap.add_argument('--count', type=int, default=2, help='spots per town (default 2)')
     ap.add_argument('--explain', action='store_true',
                     help="print, per town, why road points were turned down as spots")
+    ap.add_argument('--variants', default='',
+                    help='only these variants: names or the first two digits of their ids, '
+                         'comma-separated (e.g. 91,94,81,83,85; default all)')
+    ap.add_argument('--all-controls', action='store_true',
+                    help='every control variant at every spot (default: one per spot, in turn)')
     ap.add_argument('--max-bend', type=float, default=MAX_TURN_DEG,
                     help='how many degrees the hazard road may bend either side of M (default %(default)g)')
     ap.add_argument('--duration', default='%g,%g' % DURATION_S,
@@ -373,6 +405,7 @@ def main():
         shutil.rmtree(out)
     os.makedirs(out)
 
+    wanted = {v.strip() for v in args.variants.split(',') if v.strip()}
     saved, k = [], 0
     for town in [t.strip() for t in args.towns.split(',') if t.strip()]:
         town_map = load_map(carla, carla_root, town)
@@ -391,8 +424,19 @@ def main():
             k += 1
             meet = spot['meet'].transform.location
             for variant, (scenario, first_id, params) in VARIANTS.items():
+                if wanted and variant not in wanted and str(first_id // 1000) not in wanted:
+                    continue
+                if variant in CONTROLS and not args.all_controls:
+                    picked = [c for c in CONTROLS if not wanted or c in wanted
+                              or str(VARIANTS[c][1] // 1000) in wanted]
+                    if variant != picked[k % len(picked)]:
+                        continue                               # one control per spot, in turn
                 if scenario == 'GlareOncomingOvertake' and not spot['overtake_ok']:
                     continue                                   # too little straight road for its cars
+                if scenario == 'GlarePedestrianPopOut' and params.get('adversary') != 'none':
+                    params = dict(params, walker=WALKERS[k % len(WALKERS)])
+                    if params.get('source') == 'prop':
+                        params['prop'] = PROPS[k % len(PROPS)]
                 route_id = first_id + k
                 name = '%d_%s_%s' % (route_id, variant, town)
                 path = os.path.join(out, name + '.xml')
@@ -409,6 +453,7 @@ def main():
                 topic = next(t for prefix, t in TOPIC.items() if variant.startswith(prefix))
                 saved.append({'id': str(route_id), 'name': name, 'family': FAMILY, 'scenario': scenario,
                               'variant': variant, 'topic': topic, 'sun_offset': 0.0,
+                              'control': variant in CONTROLS,
                               'town': town, 'file': os.path.relpath(path, ROUTES),
                               'meet': [round(meet.x, 1), round(meet.y, 1)], 'sidewalk': spot['sidewalk'],
                               'approach_m': round(approach, 1), 'est_duration_s': round(duration, 1)})
