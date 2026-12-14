@@ -81,6 +81,11 @@ cars. Bench2Drive itself turns scenario cars' lights off beyond about 50 m of
 the ego, so those light up only when closer; background traffic stays lit to
 90 m. Keep Bench2Drive's own files unedited.
 
+**The ego's own headlights.** Bench2Drive leaves the ego dark at night, so the
+road ahead is lit only by other cars. `--ego-lights low` (the default) keeps
+the ego's low beams on for the whole route, for both drivers; `high` adds high
+beams; `off` gives the old dark runs. `run_info.json` records it.
+
 | Family | Scenarios | Why |
 | --- | --- | --- |
 | `overtaking` | 6 | Passing a blockage into oncoming traffic whose headlights are the glare |

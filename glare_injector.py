@@ -65,6 +65,15 @@ GLARE_CAMERAS = ('CAM_FRONT', 'CAM_FRONT_LEFT', 'CAM_FRONT_RIGHT')
 _LOW_BEAM = int(carla.VehicleLightState.LowBeam)
 _HIGH_BEAM = int(carla.VehicleLightState.HighBeam)
 
+# The ego's own headlights, from GLARE_EGO_LIGHTS (run.py --ego-lights): 'low' or
+# 'high' keeps them on for the whole route, 'off' (the default here) leaves them as
+# the leaderboard set them, which at night in Bench2Drive is off.
+EGO_LIGHTS = {
+    'low': int(carla.VehicleLightState.Position | carla.VehicleLightState.LowBeam),
+    'high': int(carla.VehicleLightState.Position | carla.VehicleLightState.LowBeam
+                | carla.VehicleLightState.HighBeam),
+}
+
 
 def headlamp_count(actor):
     """How many headlights `actor` has: 2 on four wheels, 1 on a motorcycle, 0 on a bicycle."""
@@ -533,6 +542,7 @@ class GlareMixin:
         self._glare_injector()
 
     def tick(self, input_data):
+        self._keep_ego_lights()
         tick_data = super().tick(input_data)
         injector = self._glare_injector()
         if injector is None:
@@ -543,6 +553,17 @@ class GlareMixin:
                 frame = input_data[cam_id][0]
                 images[cam_id] = injector.apply(cam_id, images[cam_id], frame)
         return tick_data
+
+    def _keep_ego_lights(self):
+        """Switch the ego's headlights on (GLARE_EGO_LIGHTS low or high), every step in
+        case something switches them off. They show from the next frame on."""
+        wanted = EGO_LIGHTS.get(os.environ.get('GLARE_EGO_LIGHTS', 'off'))
+        injector = getattr(self, '_glare', None)
+        if wanted is None or injector is None:
+            return
+        state = int(injector.hero.get_light_state())
+        if state & wanted != wanted:
+            injector.hero.set_light_state(carla.VehicleLightState(state | wanted))
 
     def _glare_injector(self):
         """The injector, created on first use (normally from setup()).

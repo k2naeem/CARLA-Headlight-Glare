@@ -21,7 +21,8 @@ meaning. scenario.json fixes everything a run depends on:
     - the conditions it runs under, each a fixed set of run.py settings:
         night_clean  no glare, night        night_glare  headlight glare
         day_clean    clear evening, sun     day_glare    the same with sun glare
-      with the sun's angle worked out once and saved;
+      with the sun's angle worked out once and saved, and the ego's low
+      beams on in all four;
     - the train/test split, tags, a note, the draft it came from and the
       git commit it was kept at.
 Then a run needs only the ID and a condition:
@@ -84,10 +85,11 @@ SUN_ALTITUDE = 8.0                     # degrees: a low sun just above the road,
 
 
 def conditions(sun_offset, sun_azimuth, glare, glare_size, sun, sun_altitude):
-    """The four conditions, as the run.py settings each one fixes."""
-    night = dict(sun=0.0, sun_weather=False, headlights='scene')
+    """The four conditions, as the run.py settings each one fixes. The ego drives with
+    its low beams on in all four, as a real car would at night."""
+    night = dict(sun=0.0, sun_weather=False, headlights='scene', ego_lights='low')
     day = dict(glare=0.0, glare_size=1.0, sun_altitude=sun_altitude, sun_offset=sun_offset,
-               sun_azimuth=sun_azimuth, headlights='scene')
+               sun_azimuth=sun_azimuth, headlights='scene', ego_lights='low')
     return {
         'night_clean': dict(night, glare=0.0, glare_size=1.0),
         'night_glare': dict(night, glare=glare, glare_size=glare_size),

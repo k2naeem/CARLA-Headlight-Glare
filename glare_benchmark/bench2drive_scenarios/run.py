@@ -380,6 +380,7 @@ def leaderboard_env(args, b2d, carla, run_dir, route_file, scenario_root):
         'GLARE_SEVERITY': str(args.glare),
         'GLARE_SIZE': str(args.glare_size),
         'GLARE_HEADLIGHTS': args.headlights,
+        'GLARE_EGO_LIGHTS': args.ego_lights,
         'GLARE_DEBUG_EVERY': str(args.debug_every),
         'GLARE_STRICT': '0' if args.no_strict else '1',
         'GLARE_SUN': str(args.sun),
@@ -473,7 +474,7 @@ def run_one(args, b2d, carla, scenario, out_root, rep=1, condition=None):
         sun = (dict(sun_level=args.sun, sun_altitude=args.sun_altitude, sun_offset=args.sun_offset,
                     sun_placed=placed) if sky else {})
         json.dump(dict(scenario, glare_level=args.glare, glare_size=args.glare_size, **sun, condition=condition,
-                       headlights=args.headlights, driver=args.driver, repeat=rep, started=started,
+                       headlights=args.headlights, ego_lights=args.ego_lights, driver=args.driver, repeat=rep, started=started,
                        finished=datetime.datetime.now().isoformat(timespec='seconds'),
                        exit_status=status), fh, indent=1)
 
@@ -672,6 +673,9 @@ def main():
     r.add_argument('--headlights', choices=['low', 'high', 'scene'], default='low',
                    help="force low or high beams on nearby traffic (default low); "
                         "'scene' keeps Bench2Drive's lighting, where most cars are dark")
+    r.add_argument('--ego-lights', choices=['low', 'high', 'off'], default='low',
+                   help="the ego's own headlights for the whole route (default low); 'off' leaves "
+                        "Bench2Drive's, which are off at night")
     r.add_argument('--debug-every', type=int, default=10,
                    help='save debug/ frames with each lit car and its glare verdict every N steps (0 = off)')
     r.add_argument('--driver', choices=sorted(DRIVERS), default='npc',
