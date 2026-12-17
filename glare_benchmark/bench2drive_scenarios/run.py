@@ -673,9 +673,10 @@ def main():
     r.add_argument('--headlights', choices=['low', 'high', 'scene'], default='low',
                    help="force low or high beams on nearby traffic (default low); "
                         "'scene' keeps Bench2Drive's lighting, where most cars are dark")
-    r.add_argument('--ego-lights', choices=['low', 'high', 'off'], default='low',
-                   help="the ego's own headlights for the whole route (default low); 'off' leaves "
-                        "Bench2Drive's, which are off at night")
+    r.add_argument('--ego-lights', choices=['auto', 'low', 'high', 'off'], default='auto',
+                   help="the ego's own headlights for the whole route: auto (default) is low beams "
+                        "on small maps and high beams on Town12/13, where its low beams barely show; "
+                        "'off' leaves Bench2Drive's")
     r.add_argument('--debug-every', type=int, default=10,
                    help='save debug/ frames with each lit car and its glare verdict every N steps (0 = off)')
     r.add_argument('--driver', choices=sorted(DRIVERS), default='npc',

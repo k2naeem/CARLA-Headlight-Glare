@@ -81,10 +81,12 @@ cars. Bench2Drive itself turns scenario cars' lights off beyond about 50 m of
 the ego, so those light up only when closer; background traffic stays lit to
 90 m. Keep Bench2Drive's own files unedited.
 
-**The ego's own headlights.** Bench2Drive leaves the ego dark at night, so the
-road ahead is lit only by other cars. `--ego-lights low` (the default) keeps
-the ego's low beams on for the whole route, for both drivers; `high` adds high
-beams; `off` gives the old dark runs. `run_info.json` records it.
+**The ego's own headlights.** Bench2Drive turns the ego's low beams on at
+night, but on the large maps (Town12, Town13) they barely light the road, so
+the road ahead is lit only by other cars. `--ego-lights auto` (the default)
+keeps low beams on in Town01 and high beams on the large maps, where they
+light the road about as much as low beams do in Town01. `low` or `high` forces
+one beam everywhere; `off` leaves Bench2Drive's. `run_info.json` records it.
 
 | Family | Scenarios | Why |
 | --- | --- | --- |

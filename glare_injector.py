@@ -67,12 +67,16 @@ _HIGH_BEAM = int(carla.VehicleLightState.HighBeam)
 
 # The ego's own headlights, from GLARE_EGO_LIGHTS (run.py --ego-lights): 'low' or
 # 'high' keeps them on for the whole route, 'off' (the default here) leaves them as
-# the leaderboard set them, which at night in Bench2Drive is off.
+# the leaderboard set them (low beams at night). 'auto' is low beams on the small
+# maps and high beams on the large ones (LARGE_MAPS): there the ego's low beams
+# barely light the road (road ahead about 2 of 255 in a dark Town12 run), and its
+# high beams give about what low beams give in Town01 (15 to 20).
 EGO_LIGHTS = {
     'low': int(carla.VehicleLightState.Position | carla.VehicleLightState.LowBeam),
     'high': int(carla.VehicleLightState.Position | carla.VehicleLightState.LowBeam
                 | carla.VehicleLightState.HighBeam),
 }
+LARGE_MAPS = ('Town12', 'Town13', 'Town15')
 
 
 def headlamp_count(actor):
@@ -556,10 +560,19 @@ class GlareMixin:
 
     def _keep_ego_lights(self):
         """Switch the ego's headlights on (GLARE_EGO_LIGHTS low or high), every step in
-        case something switches them off. They show from the next frame on."""
-        wanted = EGO_LIGHTS.get(os.environ.get('GLARE_EGO_LIGHTS', 'off'))
+        case something switches them off. They show from the next frame on. 'auto'
+        picks the beam from the map once (see EGO_LIGHTS)."""
         injector = getattr(self, '_glare', None)
-        if wanted is None or injector is None:
+        if injector is None:
+            return
+        wanted = getattr(self, '_ego_light_bits', False)
+        if wanted is False:
+            mode = os.environ.get('GLARE_EGO_LIGHTS', 'off')
+            if mode == 'auto':
+                town = injector.world.get_map().name.split('/')[-1]
+                mode = 'high' if town in LARGE_MAPS else 'low'
+            wanted = self._ego_light_bits = EGO_LIGHTS.get(mode)
+        if wanted is None:
             return
         state = int(injector.hero.get_light_state())
         if state & wanted != wanted:
