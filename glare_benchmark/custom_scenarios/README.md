@@ -146,13 +146,17 @@ python make_routes.py --towns Town01,Town04,Town07,Town12,Town13 --count 6
 ```
 
 `--lanes 2,3` finds roads with two or three lanes each way instead, as on urban
-arterials: most of Town03, 05 and 10HD. There the ego drives in its kerb-side
-lane and the oncoming cars in the inner oncoming lane, so the pedestrian starts
-in the middle of the road, beside that car, and runs across any median and the
-ego's inner lanes into its lane (about 2.5 s with two lanes each way, 4 s with
-three or a median); from the far kerb they cross the whole road. A median,
-shoulders or a centre turn lane between the two ways are crossed on foot, not
-driven. City blocks are short, so `--distance 60` (trigger point 60 m before the
+arterials: most of Town03, 05 and 10HD. There the ego drives in its inner
+lane, next to the centre line or median, and the oncoming cars in the inner
+oncoming lane, so their glare covers the ego's path as on a narrow road. (A
+first try with the ego in the kerb-side lane left the oncoming cars far off to
+the left of the camera, across the median, hiding nothing, and the pedestrian
+needed 4-5 s to reach the ego's lane.) The pedestrian starts in the middle of
+the road: on the median, 0.5 m from its edge by the oncoming car's inner lamp,
+or with no median just beside the car, and runs into the ego's lane (about 2 s);
+from the far kerb they cross the oncoming lanes and the median. They walk on off
+the road past the ego's outer lanes. A median, shoulders or a centre turn lane
+between the two ways are crossed on foot, not driven. City blocks are short, so `--distance 60` (trigger point 60 m before the
 meeting point instead of 90) finds far more spots there. Only the pedestrian
 variants are written on these roads; the overtakes need one lane each way and
 no median. The index and the catalogue record the lanes each way, the median

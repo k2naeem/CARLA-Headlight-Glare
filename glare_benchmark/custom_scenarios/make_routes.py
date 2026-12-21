@@ -8,7 +8,7 @@ Run on the Ubuntu machine, from the conda env with the CARLA 0.9.15 Python API:
 
 No CARLA server is needed: each town's OpenDRIVE file is read straight from
 $CARLA_ROOT. A spot is a stretch of two-way road, one lane each way (or, with
---lanes 2 or 3, more each way with the ego in the kerb-side lane, as on urban
+--lanes 2 or 3, more each way with the ego in its inner lane, as on urban
 arterials, with or without a median between the two ways), with no
 junction, from the trigger point to 70 m past the meeting point M, bending no
 more than --max-bend degrees (15 by default) either side of M. The 30 m lead-in
@@ -201,18 +201,23 @@ def across_centre(carla, inner):
 
 def oncoming_if_two_way(carla, wp, lanes=(1,)):
     """(innermost oncoming lane, outermost oncoming lane, lanes each way, metres of
-    median between the two ways) if wp is the kerb-side lane of a two-way road with
-    the same number of lanes each way, that number in `lanes`; else None. With lanes
-    (1,) and no median, that is the only lane its way, beside one oncoming lane."""
+    median between the two ways) if wp is the inner lane of its way (next to the
+    centre line or median) on a two-way road with the same number of lanes each
+    way, that number in `lanes`; else None. With lanes (1,) and no median, that is
+    the only lane its way, beside one oncoming lane.
+
+    The ego drives in that inner lane: on a wide road the oncoming cars are then
+    right beside its path, so their glare covers it, as it does on a narrow road.
+    From the kerb-side lane they are far off to the left of the camera."""
     if wp.lane_type != carla.LaneType.Driving or wp.is_junction:
         return None
-    if driving(carla, wp.get_right_lane(), wp) is not None:
-        return None                                    # not the kerb-side lane
-    own, inner = 1, wp
-    while driving(carla, inner.get_left_lane(), wp) is not None:
-        inner = inner.get_left_lane()
+    if driving(carla, wp.get_left_lane(), wp) is not None:
+        return None                                    # not the inner lane
+    own, outer = 1, wp
+    while driving(carla, outer.get_right_lane(), wp) is not None:
+        outer = outer.get_right_lane()
         own += 1
-    crossed = across_centre(carla, inner)
+    crossed = across_centre(carla, wp)
     if crossed is None:
         return None
     onc, median = crossed
@@ -267,7 +272,7 @@ def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None, lanes=(1
         found = oncoming_if_two_way(carla, wp, lanes)
         if found is None:
             if why is not None:
-                why['at M: not %s lane(s) each way, or not the kerb-side lane (or one-way, or a junction)'
+                why['at M: not %s lane(s) each way, or not the inner lane (or one-way, or a junction)'
                     % '/'.join(map(str, lanes))] += 1
             continue
         onc, far_lane, n, median = found
@@ -439,7 +444,7 @@ def main():
                     help='every control variant at every spot (default: one per spot, in turn)')
     ap.add_argument('--lanes', default='1',
                     help='lanes each way a spot may have, comma-separated (default 1; 2,3 for urban '
-                         'arterials, where the ego drives in the kerb-side lane; 1,2,3 for all)')
+                         'arterials, where the ego drives in its inner lane; 1,2,3 for all)')
     ap.add_argument('--distance', type=float,
                     help='metres from the trigger point to the meeting point, for every pedestrian '
                          'variant (default: theirs, 90). City blocks are short: 60 finds far more '

@@ -29,10 +29,14 @@ GlarePedestrianPopOut
     step-out itself, which the first car, by then beside the ego, cannot.
 
     On a road with two (or more) lanes each way, as on an urban arterial, the
-    ego drives in its kerb-side lane and the oncoming cars in the inner
-    oncoming lane. The pedestrian then starts in the middle of the road, beside
-    that car on its inner side, and runs across any median and the ego's inner
-    lanes into the ego's lane. From the far kerb ('kerb', 'prop') they cross every lane.
+    ego drives in its inner lane and the oncoming cars in the inner oncoming
+    lane, so the cars pass close beside the ego's path and their glare covers
+    it. (From the kerb-side lane they are far off to the left of the camera,
+    across the median, and hide nothing.) The pedestrian starts in the middle
+    of the road: on the median beside the car's inner lamp, or with no median
+    just beside the car, and runs into the ego's lane. From the far kerb
+    ('kerb', 'prop') they cross the oncoming lanes and any median. Either way
+    they walk on off the road past the ego's outer lanes.
 
 GlareOncomingOvertake
     A slow lit oncoming car with a second vehicle close behind it, hidden in
@@ -116,6 +120,9 @@ BA_FRONT_VEHICLES = 2
 # street_lights="off" darkens every street light this close to the meet point,
 # which covers the whole stretch make_routes.py picks.
 DARK_RADIUS_M = 130.0
+# On a road with a median a pedestrian from beside the oncoming car waits on the
+# median this far in from its edge by the oncoming lane.
+MEDIAN_EDGE_M = 0.5
 
 
 def get_value_parameter(config, name, p_type, default):
@@ -576,10 +583,17 @@ class _GlareScenario(BasicScenario):
         self._distance = get_value_parameter(config, 'distance', float, self.DISTANCE)
         self._meet_wp = along(trigger_wp, self._distance)
         # The oncoming cars drive in the innermost oncoming lane. On a road with more
-        # than one lane each way the ego drives in its kerb-side lane, so its own
-        # inner lanes, and any median, lie between it and the oncoming lanes:
-        # _to_line is from the ego lane's centre to the inner edge of the oncoming lanes.
+        # than one lane each way make_routes.py puts the ego in its inner lane, so only
+        # a median, if any, lies between it and the oncoming lanes (its own other lanes
+        # are to its right). _to_line is from the ego lane's centre to the inner edge of
+        # the oncoming lanes; lanes of the ego's way left of it are counted in too, for a
+        # route that puts the ego further out.
         self._inner_lanes = same_way_lanes_left(self._meet_wp)
+        self._outer_width, right = 0.0, self._meet_wp.get_right_lane()
+        while (right is not None and right.lane_type == carla.LaneType.Driving
+               and right.lane_id * self._meet_wp.lane_id > 0):
+            self._outer_width += right.lane_width
+            right = right.get_right_lane()
         self._oncoming_lanes, self._median = oncoming_lanes(self._meet_wp)
         self._oncoming_wp = self._oncoming_lanes[0]
         self._to_line = (self._meet_wp.lane_width / 2.0 + sum(w.lane_width for w in self._inner_lanes)
@@ -703,10 +717,16 @@ class GlarePedestrianPopOut(_GlareScenario):
                          criteria_enable, timeout)
 
     def _lateral(self):
-        """The adversary's start, in metres left of the ego lane's centre (toward the car)."""
+        """The adversary's start, in metres left of the ego lane's centre (toward the car).
+
+        With a median, 'auto' starts them on the median, MEDIAN_EDGE_M in from its
+        edge by the oncoming lane: still within the glare of the car's inner lamp,
+        and they need not climb its kerb while hurrying."""
         to_line = self._to_line
         if self._ped_offset != 'auto':
             return to_line + float(self._ped_offset)
+        if self._median > 0:
+            return to_line - min(MEDIAN_EDGE_M, self._median / 2.0)
         flank = to_line + self._oncoming_wp.lane_width / 2.0 - self._car.bounding_box.extent.y
         return max(flank - 0.15, to_line)
 
@@ -911,7 +931,7 @@ class GlarePedestrianPopOut(_GlareScenario):
             wait.add_child(release)
             release = wait
 
-        off_road = self._meet_wp.lane_width / 2.0 + 2.0
+        off_road = self._meet_wp.lane_width / 2.0 + self._outer_width + 2.0   # past the ego's outer lanes
         ready = None
         if self._source != 'car':
             # Set off only once the yielding car stands, so it's never in their way.
