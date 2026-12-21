@@ -120,6 +120,8 @@ AFTER_M = 90.0        # M to the route end
 STRAIGHT_BEFORE_M = BEFORE_M - LEAD_IN_M
 STRAIGHT_AFTER_M = 70.0
 OVERTAKE_AFTER_M = 90.0   # the overtakes' cars start ~85 m past M, so they need this much
+# Between the two ways, more than this of shoulder lanes alone is a barrier, not a median.
+BARRIER_M = 1.0
 MAX_TURN_DEG = 15.0   # default for how much the road may bend either side of M (--max-bend)
 MIN_SPACING_M = 250.0 # between two spots in one town
 
@@ -184,15 +186,24 @@ def driving(carla, wp, same_as):
 
 
 def across_centre(carla, inner):
-    """(innermost oncoming driving lane, metres between) across the middle of the road
-    from `inner`, the innermost lane of its way, past anything that is not a driving
-    lane: a median, shoulders, a centre turn lane. None if there is no oncoming lane."""
-    gap, cur = 0.0, inner.get_left_lane()
+    """(innermost oncoming driving lane, metres between, whether that is a barrier)
+    across the middle of the road from `inner`, the innermost lane of its way, past
+    anything that is not a driving lane: a median, shoulders, a centre turn lane.
+    None if there is no oncoming lane.
+
+    A gap of more than BARRIER_M made only of shoulder or border lanes is taken for a
+    barrier: in Town05 and Town10HD that is a concrete wall, which hides the oncoming
+    cars and which no pedestrian crosses. A real median (Town03) is a Median lane."""
+    gap, cur, kinds = 0.0, inner.get_left_lane(), set()
     for _ in range(6):
         if cur is None:
             return None
         if cur.lane_type == carla.LaneType.Driving:
-            return (cur, gap) if cur.lane_id * inner.lane_id < 0 else None
+            if cur.lane_id * inner.lane_id > 0:
+                return None
+            barrier = gap > BARRIER_M and kinds <= {carla.LaneType.Shoulder, carla.LaneType.Border}
+            return cur, gap, barrier
+        kinds.add(cur.lane_type)
         gap += cur.lane_width
         # Toward the oncoming side: left on our side of the centre, right past it.
         cur = cur.get_left_lane() if cur.lane_id * inner.lane_id > 0 else cur.get_right_lane()
@@ -220,14 +231,14 @@ def oncoming_if_two_way(carla, wp, lanes=(1,)):
     crossed = across_centre(carla, wp)
     if crossed is None:
         return None
-    onc, median = crossed
+    onc, median, barrier = crossed
     other, far = 1, onc
     while driving(carla, far.get_right_lane(), onc) is not None:   # an oncoming lane's right is outward
         far = far.get_right_lane()
         other += 1
     if own != other or own not in lanes:
         return None
-    return onc, far, own, median
+    return onc, far, own, median, barrier
 
 
 def walk(carla, wp, length, forward, step=2.0, max_turn=MAX_TURN_DEG, why=None, lanes=1):
@@ -275,7 +286,11 @@ def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None, lanes=(1
                 why['at M: not %s lane(s) each way, or not the inner lane (or one-way, or a junction)'
                     % '/'.join(map(str, lanes))] += 1
             continue
-        onc, far_lane, n, median = found
+        onc, far_lane, n, median, barrier = found
+        if barrier:
+            if why is not None:
+                why['at M: a barrier between the two ways (a wide shoulder: a wall in Town05/10HD)'] += 1
+            continue
         straight_start = walk(carla, wp, straight_before, False, max_turn=max_turn, why=why, lanes=n)
         if straight_start is None:
             continue

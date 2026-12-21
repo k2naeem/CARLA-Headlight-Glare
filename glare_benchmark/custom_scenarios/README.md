@@ -156,7 +156,9 @@ the road: on the median, 0.5 m from its edge by the oncoming car's inner lamp,
 or with no median just beside the car, and runs into the ego's lane (about 2 s);
 from the far kerb they cross the oncoming lanes and the median. They walk on off
 the road past the ego's outer lanes. A median, shoulders or a centre turn lane
-between the two ways are crossed on foot, not driven. City blocks are short, so `--distance 60` (trigger point 60 m before the
+between the two ways are crossed on foot, not driven. A wide gap made only of shoulder
+lanes is a concrete wall in Town05 and Town10HD: it hides the oncoming cars and
+nobody crosses it, so those spots are skipped (`--explain` counts them). City blocks are short, so `--distance 60` (trigger point 60 m before the
 meeting point instead of 90) finds far more spots there. Only the pedestrian
 variants are written on these roads; the overtakes need one lane each way and
 no median. The index and the catalogue record the lanes each way, the median
