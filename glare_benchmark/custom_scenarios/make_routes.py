@@ -7,7 +7,8 @@ Run on the Ubuntu machine, from the conda env with the CARLA 0.9.15 Python API:
     python make_routes.py --duration 15,60      # spread route lengths over 15-60 s instead
 
 No CARLA server is needed: each town's OpenDRIVE file is read straight from
-$CARLA_ROOT. A spot is a stretch of two-way road, one lane each way, with no
+$CARLA_ROOT. A spot is a stretch of two-way road, one lane each way (or, with
+--lanes 2, two each way with the ego in the kerb-side lane: urban arterials), with no
 junction, from the trigger point to 70 m past the meeting point M, bending no
 more than --max-bend degrees (15 by default) either side of M. The 30 m lead-in
 before it and the end of the route after it can be any road. The overtake
@@ -174,23 +175,39 @@ def load_map(carla, carla_root, town):
         return carla.Map(town, fh.read())
 
 
-def oncoming_if_two_way(carla, wp):
-    """wp's oncoming lane if wp is the only lane its way, beside one oncoming lane; else None."""
+def driving(carla, wp, same_as):
+    """wp if it is a driving lane going the same way as `same_as`, else None."""
+    if wp is not None and wp.lane_type == carla.LaneType.Driving and wp.lane_id * same_as.lane_id > 0:
+        return wp
+    return None
+
+
+def oncoming_if_two_way(carla, wp, lanes=(1,)):
+    """(innermost oncoming lane, outermost oncoming lane, lanes each way) if wp is the
+    kerb-side lane of a two-way road with the same number of lanes each way, that
+    number in `lanes`; else None. With lanes (1,) that is the only lane its way,
+    beside one oncoming lane."""
     if wp.lane_type != carla.LaneType.Driving or wp.is_junction:
         return None
-    right = wp.get_right_lane()
-    if right is not None and right.lane_type == carla.LaneType.Driving:
+    if driving(carla, wp.get_right_lane(), wp) is not None:
+        return None                                    # not the kerb-side lane
+    own, inner = 1, wp
+    while driving(carla, inner.get_left_lane(), wp) is not None:
+        inner = inner.get_left_lane()
+        own += 1
+    onc = inner.get_left_lane()
+    if onc is None or onc.lane_type != carla.LaneType.Driving or onc.lane_id * wp.lane_id > 0:
         return None
-    left = wp.get_left_lane()
-    if left is None or left.lane_type != carla.LaneType.Driving or left.lane_id * wp.lane_id > 0:
+    other, far = 1, onc
+    while driving(carla, far.get_right_lane(), onc) is not None:   # an oncoming lane's right is outward
+        far = far.get_right_lane()
+        other += 1
+    if own != other or own not in lanes:
         return None
-    far = left.get_right_lane()
-    if far is not None and far.lane_type == carla.LaneType.Driving:
-        return None
-    return left
+    return onc, far, own
 
 
-def walk(carla, wp, length, forward, step=2.0, max_turn=MAX_TURN_DEG, why=None):
+def walk(carla, wp, length, forward, step=2.0, max_turn=MAX_TURN_DEG, why=None, lanes=1):
     """The waypoint `length` m along wp's lane if it bends no more than max_turn
     degrees from wp's heading and stays two-way; else None (and, with a `why`
     Counter, counts the reason under 'before:' or 'after:' M)."""
@@ -212,12 +229,12 @@ def walk(carla, wp, length, forward, step=2.0, max_turn=MAX_TURN_DEG, why=None):
         turn = (wp.transform.rotation.yaw - yaw + 180.0) % 360.0 - 180.0
         if abs(turn) > max_turn:
             return fail('bends more than --max-bend')
-        if oncoming_if_two_way(carla, wp) is None:
-            return fail('stops being one lane each way')
+        if oncoming_if_two_way(carla, wp, (lanes,)) is None:
+            return fail('the number of lanes changes (or one-way, or a junction)')
     return wp
 
 
-def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None):
+def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None, lanes=(1,)):
     """Up to `count` meet points M, spread over the map and at least MIN_SPACING_M
     apart, sidewalks first.
 
@@ -228,15 +245,17 @@ def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None):
     for wp in town_map.generate_waypoints(5.0):
         if why is not None:
             why['road points checked'] += 1
-        onc = oncoming_if_two_way(carla, wp)
-        if onc is None:
+        found = oncoming_if_two_way(carla, wp, lanes)
+        if found is None:
             if why is not None:
-                why['at M: not one lane each way (multi-lane, one-way or a junction)'] += 1
+                why['at M: not %s lane(s) each way, or not the kerb-side lane (or one-way, or a junction)'
+                    % '/'.join(map(str, lanes))] += 1
             continue
-        straight_start = walk(carla, wp, STRAIGHT_BEFORE_M, False, max_turn=max_turn, why=why)
+        onc, far_lane, n = found
+        straight_start = walk(carla, wp, STRAIGHT_BEFORE_M, False, max_turn=max_turn, why=why, lanes=n)
         if straight_start is None:
             continue
-        straight_end = walk(carla, wp, STRAIGHT_AFTER_M, True, max_turn=max_turn, why=why)
+        straight_end = walk(carla, wp, STRAIGHT_AFTER_M, True, max_turn=max_turn, why=why, lanes=n)
         if straight_end is None:
             continue
         start, back = extend_back(straight_start, BEFORE_M - STRAIGHT_BEFORE_M)
@@ -245,12 +264,20 @@ def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None):
             if why is not None:
                 why['the road begins or ends within the lead-in or route end'] += 1
             continue
-        far = onc.get_right_lane()
-        sidewalk = far is not None and far.lane_type == carla.LaneType.Sidewalk
-        overtake_ok = walk(carla, wp, OVERTAKE_AFTER_M, True, max_turn=max_turn) is not None
+        # A sidewalk on the far side, past any shoulder, parking or bike lane.
+        far, sidewalk = far_lane.get_right_lane(), False
+        for _ in range(3):
+            if far is None or far.lane_type == carla.LaneType.Driving:
+                break
+            if far.lane_type == carla.LaneType.Sidewalk:
+                sidewalk = True
+                break
+            far = far.get_right_lane()
+        # The overtakes need one lane each way.
+        overtake_ok = n == 1 and walk(carla, wp, OVERTAKE_AFTER_M, True, max_turn=max_turn) is not None
         candidates.append((not sidewalk, round(wp.transform.location.x), round(wp.transform.location.y),
                            dict(meet=wp, start=start, straight_start=straight_start, straight_end=straight_end,
-                                end=end, sidewalk=sidewalk, overtake_ok=overtake_ok)))
+                                end=end, sidewalk=sidewalk, overtake_ok=overtake_ok, lanes=n)))
     candidates.sort(key=lambda c: c[:3])
 
     # Spread the spots over the map: the first is the lowest-x candidate, and each
@@ -390,6 +417,9 @@ def main():
                          'comma-separated (e.g. 91,94,81,83,85; default all)')
     ap.add_argument('--all-controls', action='store_true',
                     help='every control variant at every spot (default: one per spot, in turn)')
+    ap.add_argument('--lanes', default='1',
+                    help='lanes each way a spot may have, comma-separated (default 1; 2 for urban '
+                         'arterials, where the ego drives in the kerb-side lane; 1,2 for both)')
     ap.add_argument('--max-bend', type=float, default=MAX_TURN_DEG,
                     help='how many degrees the hazard road may bend either side of M (default %(default)g)')
     ap.add_argument('--duration', default='%g,%g' % DURATION_S,
@@ -397,6 +427,12 @@ def main():
                          '(default %(default)s)')
     args = ap.parse_args()
     low, high = durations(args.duration)
+    try:
+        lanes = tuple(sorted({int(v) for v in args.lanes.split(',') if v.strip()}))
+    except ValueError:
+        sys.exit('--lanes takes numbers like 1 or 1,2 (got %r)' % args.lanes)
+    if not lanes or min(lanes) < 1:
+        sys.exit('--lanes takes numbers like 1 or 1,2 (got %r)' % args.lanes)
 
     carla, carla_root = carla_api(args.carla)
 
@@ -413,7 +449,7 @@ def main():
             print('%-9s skipped: no OpenDRIVE file under %s (Town12/13 need AdditionalMaps)' % (town, carla_root))
             continue
         why = collections.Counter() if args.explain else None
-        spots = find_spots(carla, town_map, args.count, args.max_bend, why)
+        spots = find_spots(carla, town_map, args.count, args.max_bend, why, lanes)
         print('%-9s %d spot(s)' % (town, len(spots)))
         if why is not None:
             checked = why.pop('road points checked', 0)
@@ -456,9 +492,11 @@ def main():
                               'control': variant in CONTROLS,
                               'town': town, 'file': os.path.relpath(path, ROUTES),
                               'meet': [round(meet.x, 1), round(meet.y, 1)], 'sidewalk': spot['sidewalk'],
+                              'lanes': spot['lanes'],
                               'approach_m': round(approach, 1), 'est_duration_s': round(duration, 1)})
-                print('   %s  M at (%.0f, %.0f), approach %.0f m, ~%.0f s%s'
-                      % (name, meet.x, meet.y, approach, duration, '' if spot['sidewalk'] else '  no sidewalk'))
+                print('   %s  M at (%.0f, %.0f), approach %.0f m, ~%.0f s, %d lane(s) each way%s'
+                      % (name, meet.x, meet.y, approach, duration, spot['lanes'],
+                         '' if spot['sidewalk'] else ', no sidewalk'))
 
     save_index(FAMILY, saved)
     if not saved:

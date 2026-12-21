@@ -202,6 +202,10 @@ def tags_for(draft, params):
     # No hazard (the pedestrian doesn't cross, or there is none): scored apart from the hazards.
     if draft.get('control') or params.get('cross') == 'no' or params.get('adversary') == 'none':
         tags.append('control')
+    if draft.get('lanes'):
+        tags.append('lanes-%d' % draft['lanes'])        # lanes each way at the spot
+    if draft.get('sidewalk') is not None:
+        tags.append('sidewalk' if draft['sidewalk'] else 'no-sidewalk')
     if draft.get('signalised') is not None:
         tags.append('signalised' if draft['signalised'] else 'unsignalised')
     return tags

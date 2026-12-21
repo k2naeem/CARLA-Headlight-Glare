@@ -14,7 +14,8 @@ every run.
 
 ## The scenarios
 
-Both run at night on a straight road with one lane each way. The glare
+Both run at night on a straight road with one lane each way (the pedestrian
+scenarios also on two lanes each way; see below). The glare
 source is a car the scenario drives itself, headlights on, so the timing is
 the same every run, whatever speed the ego drives. While a scenario runs,
 Bench2Drive's background traffic keeps no car ahead of the ego in its lane
@@ -142,6 +143,19 @@ more:
 
 ```bash
 python make_routes.py --towns Town01,Town04,Town07,Town12,Town13 --count 6
+```
+
+`--lanes 2` finds roads with two lanes each way instead, as on urban arterials,
+which is most of Town03, 05 and 10HD (`--lanes 1,2` takes both). There the ego
+drives in its kerb-side lane and the oncoming cars in the inner oncoming lane,
+so the pedestrian starts in the middle of the road, beside that car, and runs
+across the ego's inner lane into its lane; from the far kerb they cross all four
+lanes. Only the pedestrian variants are written there; the overtakes need one
+lane each way. The index and the catalogue record the lanes each way and
+whether the spot has a sidewalk (tags `lanes-2`, `sidewalk`):
+
+```bash
+python make_routes.py --towns Town03,Town05,Town10HD --lanes 2 --count 4 --variants 94,86,81,83,84,85,87,88
 ```
 
 Each spot gets one route per variant (the overtakes only where 90 m of such road

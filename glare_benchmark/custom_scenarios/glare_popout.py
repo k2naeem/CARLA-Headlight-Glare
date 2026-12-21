@@ -28,6 +28,12 @@ GlarePedestrianPopOut
     (line_up), a few metres behind them, so its glare covers the wait and the
     step-out itself, which the first car, by then beside the ego, cannot.
 
+    On a road with two (or more) lanes each way, as on an urban arterial, the
+    ego drives in its kerb-side lane and the oncoming cars in the inner
+    oncoming lane. The pedestrian then starts in the middle of the road, between
+    that car and the centre line, and runs across the ego's inner lane into
+    the ego's lane. From the far kerb ('kerb', 'prop') they cross every lane.
+
 GlareOncomingOvertake
     A slow lit oncoming car with a second vehicle close behind it, hidden in
     its glare. When the ego is within `swing_dist` of the second one, it pulls
@@ -146,6 +152,29 @@ def oncoming_lane(wp):
         raise ValueError('no oncoming lane left of the ego lane at %s: these scenarios need a '
                          'two-way road (make_routes.py finds them)' % wp.transform.location)
     return left
+
+
+def same_way_lanes_left(wp):
+    """The driving lanes of wp's own direction left of wp (between it and the centre
+    line), nearest first; none on a road with one lane each way."""
+    lanes, left = [], wp.get_left_lane()
+    while left is not None and left.lane_type == carla.LaneType.Driving and left.lane_id * wp.lane_id > 0:
+        lanes.append(left)
+        left = left.get_left_lane()
+    return lanes
+
+
+def oncoming_lanes(wp):
+    """The oncoming driving lanes, innermost (next to the centre line) first, across
+    any lanes of wp's own direction: on a road with two lanes each way and the ego
+    in the kerb-side lane, the ego's inner lane lies between them."""
+    inner = same_way_lanes_left(wp)
+    lanes = [oncoming_lane(inner[-1] if inner else wp)]
+    right = lanes[0].get_right_lane()                 # an oncoming lane's right is away from the centre
+    while right is not None and right.lane_type == carla.LaneType.Driving and right.lane_id * lanes[0].lane_id > 0:
+        lanes.append(right)
+        right = right.get_right_lane()
+    return lanes
 
 
 def motorcycle_model():
@@ -536,7 +565,13 @@ class _GlareScenario(BasicScenario):
         trigger_wp = self._map.get_waypoint(config.trigger_points[0].location)
         self._distance = get_value_parameter(config, 'distance', float, self.DISTANCE)
         self._meet_wp = along(trigger_wp, self._distance)
-        self._oncoming_wp = oncoming_lane(self._meet_wp)
+        # The oncoming cars drive in the innermost oncoming lane. On a road with more
+        # than one lane each way the ego drives in its kerb-side lane, so its own
+        # inner lanes lie between it and the centre line (_to_line).
+        self._inner_lanes = same_way_lanes_left(self._meet_wp)
+        self._oncoming_lanes = oncoming_lanes(self._meet_wp)
+        self._oncoming_wp = self._oncoming_lanes[0]
+        self._to_line = self._meet_wp.lane_width / 2.0 + sum(w.lane_width for w in self._inner_lanes)
         beams = get_value_parameter(config, 'beams', str, 'low')
         if beams not in BEAMS:
             raise ValueError("'beams' must be 'low' or 'high', not %r" % beams)
@@ -657,15 +692,15 @@ class GlarePedestrianPopOut(_GlareScenario):
 
     def _lateral(self):
         """The adversary's start, in metres left of the ego lane's centre (toward the car)."""
-        to_line = self._meet_wp.lane_width / 2.0
+        to_line = self._to_line
         if self._ped_offset != 'auto':
             return to_line + float(self._ped_offset)
         flank = to_line + self._oncoming_wp.lane_width / 2.0 - self._car.bounding_box.extent.y
         return max(flank - 0.15, to_line)
 
     def _far_edge(self):
-        """Metres left of the ego lane's centre to the far edge of the oncoming lane."""
-        return self._meet_wp.lane_width / 2.0 + self._oncoming_wp.lane_width
+        """Metres left of the ego lane's centre to the far edge of the oncoming lanes (the far kerb)."""
+        return self._to_line + sum(w.lane_width for w in self._oncoming_lanes)
 
     def _walk_dist(self):
         """How far the adversary moves when it sets off."""
@@ -798,7 +833,7 @@ class GlarePedestrianPopOut(_GlareScenario):
         ego_speed = CarlaDataProvider.get_velocity(self.ego_vehicles[0])
         walk_s = self._lateral() / self._speed
         depth = ego_speed * (walk_s + self._arrive_before) + self.ego_vehicles[0].bounding_box.extent.x
-        lamp = (self._meet_wp.lane_width / 2.0 + self._oncoming_wp.lane_width / 2.0
+        lamp = (self._to_line + self._oncoming_wp.lane_width / 2.0
                 - 0.6)                                    # inner lamp, ~0.6 m in from the car's centre line
         # Line up line_up x walk_s after the step-out, then add how far both close in meanwhile.
         f = self._line_up
@@ -953,6 +988,9 @@ class GlareOncomingOvertake(_GlareScenario):
                          criteria_enable, timeout)
 
     def _initialize_actors(self, config):
+        if self._inner_lanes:
+            raise ValueError('the overtakes need a road with one lane each way (make_routes.py only '
+                             'writes them there)')
         self._lead, self._lead_s = self._spawn_car(self._lead_ahead, CAR_MODEL)
         behind = self._lead_s + self._catch_gap + 2 * self._lead.bounding_box.extent.x
         model = motorcycle_model() if self._follower == 'motorcycle' else CAR_MODEL
