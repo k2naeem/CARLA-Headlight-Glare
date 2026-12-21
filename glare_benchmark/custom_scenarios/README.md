@@ -145,17 +145,21 @@ more:
 python make_routes.py --towns Town01,Town04,Town07,Town12,Town13 --count 6
 ```
 
-`--lanes 2` finds roads with two lanes each way instead, as on urban arterials,
-which is most of Town03, 05 and 10HD (`--lanes 1,2` takes both). There the ego
-drives in its kerb-side lane and the oncoming cars in the inner oncoming lane,
-so the pedestrian starts in the middle of the road, beside that car, and runs
-across the ego's inner lane into its lane; from the far kerb they cross all four
-lanes. Only the pedestrian variants are written there; the overtakes need one
-lane each way. The index and the catalogue record the lanes each way and
-whether the spot has a sidewalk (tags `lanes-2`, `sidewalk`):
+`--lanes 2,3` finds roads with two or three lanes each way instead, as on urban
+arterials: most of Town03, 05 and 10HD. There the ego drives in its kerb-side
+lane and the oncoming cars in the inner oncoming lane, so the pedestrian starts
+in the middle of the road, beside that car, and runs across any median and the
+ego's inner lanes into its lane (about 2.5 s with two lanes each way, 4 s with
+three or a median); from the far kerb they cross the whole road. A median,
+shoulders or a centre turn lane between the two ways are crossed on foot, not
+driven. City blocks are short, so `--distance 60` (trigger point 60 m before the
+meeting point instead of 90) finds far more spots there. Only the pedestrian
+variants are written on these roads; the overtakes need one lane each way and
+no median. The index and the catalogue record the lanes each way, the median
+and whether the spot has a sidewalk (tags `lanes-2`, `median`, `sidewalk`):
 
 ```bash
-python make_routes.py --towns Town03,Town05,Town10HD --lanes 2 --count 4 --variants 94,86,81,83,84,85,87,88
+python make_routes.py --towns Town03,Town05,Town10HD --lanes 2,3 --distance 60 --count 4 --variants 94,86,81,83,84,85,87,88
 ```
 
 Each spot gets one route per variant (the overtakes only where 90 m of such road

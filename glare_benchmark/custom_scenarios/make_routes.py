@@ -8,7 +8,8 @@ Run on the Ubuntu machine, from the conda env with the CARLA 0.9.15 Python API:
 
 No CARLA server is needed: each town's OpenDRIVE file is read straight from
 $CARLA_ROOT. A spot is a stretch of two-way road, one lane each way (or, with
---lanes 2, two each way with the ego in the kerb-side lane: urban arterials), with no
+--lanes 2 or 3, more each way with the ego in the kerb-side lane, as on urban
+arterials, with or without a median between the two ways), with no
 junction, from the trigger point to 70 m past the meeting point M, bending no
 more than --max-bend degrees (15 by default) either side of M. The 30 m lead-in
 before it and the end of the route after it can be any road. The overtake
@@ -182,11 +183,27 @@ def driving(carla, wp, same_as):
     return None
 
 
+def across_centre(carla, inner):
+    """(innermost oncoming driving lane, metres between) across the middle of the road
+    from `inner`, the innermost lane of its way, past anything that is not a driving
+    lane: a median, shoulders, a centre turn lane. None if there is no oncoming lane."""
+    gap, cur = 0.0, inner.get_left_lane()
+    for _ in range(6):
+        if cur is None:
+            return None
+        if cur.lane_type == carla.LaneType.Driving:
+            return (cur, gap) if cur.lane_id * inner.lane_id < 0 else None
+        gap += cur.lane_width
+        # Toward the oncoming side: left on our side of the centre, right past it.
+        cur = cur.get_left_lane() if cur.lane_id * inner.lane_id > 0 else cur.get_right_lane()
+    return None
+
+
 def oncoming_if_two_way(carla, wp, lanes=(1,)):
-    """(innermost oncoming lane, outermost oncoming lane, lanes each way) if wp is the
-    kerb-side lane of a two-way road with the same number of lanes each way, that
-    number in `lanes`; else None. With lanes (1,) that is the only lane its way,
-    beside one oncoming lane."""
+    """(innermost oncoming lane, outermost oncoming lane, lanes each way, metres of
+    median between the two ways) if wp is the kerb-side lane of a two-way road with
+    the same number of lanes each way, that number in `lanes`; else None. With lanes
+    (1,) and no median, that is the only lane its way, beside one oncoming lane."""
     if wp.lane_type != carla.LaneType.Driving or wp.is_junction:
         return None
     if driving(carla, wp.get_right_lane(), wp) is not None:
@@ -195,16 +212,17 @@ def oncoming_if_two_way(carla, wp, lanes=(1,)):
     while driving(carla, inner.get_left_lane(), wp) is not None:
         inner = inner.get_left_lane()
         own += 1
-    onc = inner.get_left_lane()
-    if onc is None or onc.lane_type != carla.LaneType.Driving or onc.lane_id * wp.lane_id > 0:
+    crossed = across_centre(carla, inner)
+    if crossed is None:
         return None
+    onc, median = crossed
     other, far = 1, onc
     while driving(carla, far.get_right_lane(), onc) is not None:   # an oncoming lane's right is outward
         far = far.get_right_lane()
         other += 1
     if own != other or own not in lanes:
         return None
-    return onc, far, own
+    return onc, far, own, median
 
 
 def walk(carla, wp, length, forward, step=2.0, max_turn=MAX_TURN_DEG, why=None, lanes=1):
@@ -234,7 +252,8 @@ def walk(carla, wp, length, forward, step=2.0, max_turn=MAX_TURN_DEG, why=None, 
     return wp
 
 
-def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None, lanes=(1,)):
+def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None, lanes=(1,),
+               straight_before=STRAIGHT_BEFORE_M):
     """Up to `count` meet points M, spread over the map and at least MIN_SPACING_M
     apart, sidewalks first.
 
@@ -251,8 +270,8 @@ def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None, lanes=(1
                 why['at M: not %s lane(s) each way, or not the kerb-side lane (or one-way, or a junction)'
                     % '/'.join(map(str, lanes))] += 1
             continue
-        onc, far_lane, n = found
-        straight_start = walk(carla, wp, STRAIGHT_BEFORE_M, False, max_turn=max_turn, why=why, lanes=n)
+        onc, far_lane, n, median = found
+        straight_start = walk(carla, wp, straight_before, False, max_turn=max_turn, why=why, lanes=n)
         if straight_start is None:
             continue
         straight_end = walk(carla, wp, STRAIGHT_AFTER_M, True, max_turn=max_turn, why=why, lanes=n)
@@ -273,11 +292,12 @@ def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None, lanes=(1
                 sidewalk = True
                 break
             far = far.get_right_lane()
-        # The overtakes need one lane each way.
-        overtake_ok = n == 1 and walk(carla, wp, OVERTAKE_AFTER_M, True, max_turn=max_turn) is not None
+        # The overtakes need one lane each way and no median.
+        overtake_ok = n == 1 and median == 0 and walk(carla, wp, OVERTAKE_AFTER_M, True, max_turn=max_turn) is not None
         candidates.append((not sidewalk, round(wp.transform.location.x), round(wp.transform.location.y),
                            dict(meet=wp, start=start, straight_start=straight_start, straight_end=straight_end,
-                                end=end, sidewalk=sidewalk, overtake_ok=overtake_ok, lanes=n)))
+                                end=end, sidewalk=sidewalk, overtake_ok=overtake_ok, lanes=n,
+                                median=round(median, 1))))
     candidates.sort(key=lambda c: c[:3])
 
     # Spread the spots over the map: the first is the lowest-x candidate, and each
@@ -418,8 +438,12 @@ def main():
     ap.add_argument('--all-controls', action='store_true',
                     help='every control variant at every spot (default: one per spot, in turn)')
     ap.add_argument('--lanes', default='1',
-                    help='lanes each way a spot may have, comma-separated (default 1; 2 for urban '
-                         'arterials, where the ego drives in the kerb-side lane; 1,2 for both)')
+                    help='lanes each way a spot may have, comma-separated (default 1; 2,3 for urban '
+                         'arterials, where the ego drives in the kerb-side lane; 1,2,3 for all)')
+    ap.add_argument('--distance', type=float,
+                    help='metres from the trigger point to the meeting point, for every pedestrian '
+                         'variant (default: theirs, 90). City blocks are short: 60 finds far more '
+                         'spots in Town03/05/10HD; the road after it still needs %g m' % STRAIGHT_AFTER_M)
     ap.add_argument('--max-bend', type=float, default=MAX_TURN_DEG,
                     help='how many degrees the hazard road may bend either side of M (default %(default)g)')
     ap.add_argument('--duration', default='%g,%g' % DURATION_S,
@@ -449,7 +473,8 @@ def main():
             print('%-9s skipped: no OpenDRIVE file under %s (Town12/13 need AdditionalMaps)' % (town, carla_root))
             continue
         why = collections.Counter() if args.explain else None
-        spots = find_spots(carla, town_map, args.count, args.max_bend, why, lanes)
+        spots = find_spots(carla, town_map, args.count, args.max_bend, why, lanes,
+                           args.distance or STRAIGHT_BEFORE_M)
         print('%-9s %d spot(s)' % (town, len(spots)))
         if why is not None:
             checked = why.pop('road points checked', 0)
@@ -469,6 +494,10 @@ def main():
                         continue                               # one control per spot, in turn
                 if scenario == 'GlareOncomingOvertake' and not spot['overtake_ok']:
                     continue                                   # too little straight road for its cars
+                if args.distance and scenario == 'GlarePedestrianPopOut':
+                    params = dict(params, distance=args.distance)
+                if args.distance and scenario != 'GlarePedestrianPopOut':
+                    continue                                   # the overtakes keep their own layout
                 if scenario == 'GlarePedestrianPopOut' and params.get('adversary') != 'none':
                     params = dict(params, walker=WALKERS[k % len(WALKERS)])
                     if params.get('source') == 'prop':
@@ -477,7 +506,7 @@ def main():
                 name = '%d_%s_%s' % (route_id, variant, town)
                 path = os.path.join(out, name + '.xml')
                 distance = float(params['distance'])
-                base = BEFORE_M - distance                     # spot start to the trigger point
+                base = LEAD_IN_M + (args.distance or STRAIGHT_BEFORE_M) - distance   # spot start to the trigger point
                 shortest = estimate_s(base + distance + AFTER_M)
                 target = spread(k, max(low, shortest), max(high, shortest))
                 extra = max(0.0, approach_for(target, distance + AFTER_M) - base)
@@ -492,16 +521,17 @@ def main():
                               'control': variant in CONTROLS,
                               'town': town, 'file': os.path.relpath(path, ROUTES),
                               'meet': [round(meet.x, 1), round(meet.y, 1)], 'sidewalk': spot['sidewalk'],
-                              'lanes': spot['lanes'],
+                              'lanes': spot['lanes'], 'median_m': spot['median'],
                               'approach_m': round(approach, 1), 'est_duration_s': round(duration, 1)})
-                print('   %s  M at (%.0f, %.0f), approach %.0f m, ~%.0f s, %d lane(s) each way%s'
+                print('   %s  M at (%.0f, %.0f), approach %.0f m, ~%.0f s, %d lane(s) each way%s%s'
                       % (name, meet.x, meet.y, approach, duration, spot['lanes'],
+                         ', %.1f m median' % spot['median'] if spot['median'] else '',
                          '' if spot['sidewalk'] else ', no sidewalk'))
 
     save_index(FAMILY, saved)
     if not saved:
         sys.exit('No straight two-way stretch of %.0f m found; try other --towns or a larger --max-bend.'
-                 % (STRAIGHT_BEFORE_M + STRAIGHT_AFTER_M))
+                 % ((args.distance or STRAIGHT_BEFORE_M) + STRAIGHT_AFTER_M))
     print('Saved %d routes to %s' % (len(saved), out))
 
 

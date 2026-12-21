@@ -30,9 +30,9 @@ GlarePedestrianPopOut
 
     On a road with two (or more) lanes each way, as on an urban arterial, the
     ego drives in its kerb-side lane and the oncoming cars in the inner
-    oncoming lane. The pedestrian then starts in the middle of the road, between
-    that car and the centre line, and runs across the ego's inner lane into
-    the ego's lane. From the far kerb ('kerb', 'prop') they cross every lane.
+    oncoming lane. The pedestrian then starts in the middle of the road, beside
+    that car on its inner side, and runs across any median and the ego's inner
+    lanes into the ego's lane. From the far kerb ('kerb', 'prop') they cross every lane.
 
 GlareOncomingOvertake
     A slow lit oncoming car with a second vehicle close behind it, hidden in
@@ -165,16 +165,26 @@ def same_way_lanes_left(wp):
 
 
 def oncoming_lanes(wp):
-    """The oncoming driving lanes, innermost (next to the centre line) first, across
-    any lanes of wp's own direction: on a road with two lanes each way and the ego
-    in the kerb-side lane, the ego's inner lane lies between them."""
-    inner = same_way_lanes_left(wp)
-    lanes = [oncoming_lane(inner[-1] if inner else wp)]
+    """(the oncoming driving lanes, innermost first; metres of median between the two
+    ways), across any lanes of wp's own direction: with more lanes each way and the
+    ego in the kerb-side lane, its inner lanes lie between them. A median, shoulders
+    or a centre turn lane between the two ways are crossed, not driven."""
+    inner = (same_way_lanes_left(wp) or [wp])[-1]
+    median, cur = 0.0, inner.get_left_lane()
+    for _ in range(6):
+        if cur is None or cur.lane_type == carla.LaneType.Driving:
+            break
+        median += cur.lane_width
+        cur = cur.get_left_lane() if cur.lane_id * inner.lane_id > 0 else cur.get_right_lane()
+    if cur is None or cur.lane_type != carla.LaneType.Driving or cur.lane_id * wp.lane_id > 0:
+        raise ValueError('no oncoming lane left of the ego lane at %s: these scenarios need a '
+                         'two-way road (make_routes.py finds them)' % wp.transform.location)
+    lanes = [cur]
     right = lanes[0].get_right_lane()                 # an oncoming lane's right is away from the centre
     while right is not None and right.lane_type == carla.LaneType.Driving and right.lane_id * lanes[0].lane_id > 0:
         lanes.append(right)
         right = right.get_right_lane()
-    return lanes
+    return lanes, median
 
 
 def motorcycle_model():
@@ -567,11 +577,13 @@ class _GlareScenario(BasicScenario):
         self._meet_wp = along(trigger_wp, self._distance)
         # The oncoming cars drive in the innermost oncoming lane. On a road with more
         # than one lane each way the ego drives in its kerb-side lane, so its own
-        # inner lanes lie between it and the centre line (_to_line).
+        # inner lanes, and any median, lie between it and the oncoming lanes:
+        # _to_line is from the ego lane's centre to the inner edge of the oncoming lanes.
         self._inner_lanes = same_way_lanes_left(self._meet_wp)
-        self._oncoming_lanes = oncoming_lanes(self._meet_wp)
+        self._oncoming_lanes, self._median = oncoming_lanes(self._meet_wp)
         self._oncoming_wp = self._oncoming_lanes[0]
-        self._to_line = self._meet_wp.lane_width / 2.0 + sum(w.lane_width for w in self._inner_lanes)
+        self._to_line = (self._meet_wp.lane_width / 2.0 + sum(w.lane_width for w in self._inner_lanes)
+                         + self._median)
         beams = get_value_parameter(config, 'beams', str, 'low')
         if beams not in BEAMS:
             raise ValueError("'beams' must be 'low' or 'high', not %r" % beams)
@@ -988,9 +1000,9 @@ class GlareOncomingOvertake(_GlareScenario):
                          criteria_enable, timeout)
 
     def _initialize_actors(self, config):
-        if self._inner_lanes:
-            raise ValueError('the overtakes need a road with one lane each way (make_routes.py only '
-                             'writes them there)')
+        if self._inner_lanes or self._median:
+            raise ValueError('the overtakes need a road with one lane each way and no median '
+                             '(make_routes.py only writes them there)')
         self._lead, self._lead_s = self._spawn_car(self._lead_ahead, CAR_MODEL)
         behind = self._lead_s + self._catch_gap + 2 * self._lead.bounding_box.extent.x
         model = motorcycle_model() if self._follower == 'motorcycle' else CAR_MODEL

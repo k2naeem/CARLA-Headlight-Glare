@@ -204,6 +204,8 @@ def tags_for(draft, params):
         tags.append('control')
     if draft.get('lanes'):
         tags.append('lanes-%d' % draft['lanes'])        # lanes each way at the spot
+    if draft.get('median_m'):
+        tags.append('median')
     if draft.get('sidewalk') is not None:
         tags.append('sidewalk' if draft['sidewalk'] else 'no-sidewalk')
     if draft.get('signalised') is not None:
