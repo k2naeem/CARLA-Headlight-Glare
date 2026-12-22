@@ -8,6 +8,7 @@ loaded); `--driver deepsight` lets DeepSight drive.
 | File | |
 | --- | --- |
 | `run.py` | Everything: `extract`, `list`, `check`, `run`, `summary` |
+| `batch.py` | Run many drafts unattended on several GPUs (`run`), and grade them and collect their videos (`report`) |
 | `glare_agent.py` | The leaderboard agent: NpcAgent drives, the cameras record with glare |
 | `check_sun.py` | Checks where CARLA puts the sun, for sun glare (once per CARLA install) |
 | `scenarios/` | Made by `run.py extract`: one route file per scenario, by family (kept out of git) |

@@ -111,8 +111,10 @@ CAR_MODEL = 'vehicle.lincoln.mkz_2017'   # the oncoming model of carla_script_cl
 # Roadside objects a pedestrian can wait behind (source="prop"), tried in this order
 # after the one the route asks for.
 PROPS = ('static.prop.busstop', 'static.prop.advertisement', 'static.prop.kiosk_01', 'static.prop.container')
+CAR_HALF_M = 2.45    # half the length of CAR_MODEL
 YIELD_GAP_M = 2.5    # a yielding car stops with its front this far beyond the crossing line
 YIELD_DECEL = 3.0    # and slows to it at this many m/s^2
+EGO_CRUISE_MS = 8.3  # the ego's usual speed, to work out when the pedestrian must set off
 BICYCLE_MODEL = 'vehicle.diamondback.century'
 # BackgroundActivity keeps this many of its cars ahead of the ego in its lane;
 # our scenarios set it to 0 while they run and put it back after.
@@ -772,6 +774,24 @@ class GlarePedestrianPopOut(_GlareScenario):
         """Where a yielding car's centre stands: its front YIELD_GAP_M beyond the crossing line."""
         return self._cross_at + YIELD_GAP_M + self._car.bounding_box.extent.x
 
+    def _yield_ahead(self):
+        """Where a yielding car starts on a wide road, in metres past the meet point.
+
+        The pedestrian sets off only once it stands. Across two or more oncoming lanes,
+        or a median, they need longer, so must set off sooner: the car then starts closer
+        to where it stops (at the least, it is standing there already). Worked out from
+        the full crossing for a control too, so its car moves just as the hazard's does."""
+        stop = YIELD_GAP_M + CAR_HALF_M + self._cross_at
+        if len(self._oncoming_lanes) == 1 and self._median == 0:
+            return self._car_ahead
+        ego_s = (self._distance + self._cross_at - CAR_HALF_M) / EGO_CRUISE_MS
+        time_left = ego_s - self._start_left() / self._speed - self._arrive_before - 0.5
+        # From rest it takes about 1.14 sqrt(x) s to drive x m and stop, or x / speed + 2.9 s
+        # once it is far enough to reach its speed (measured: 30 m in 6.2 s at 9 m/s).
+        t = max(time_left, 0.0)
+        drive = max(self._car_speed * (t - 2.9), 0.0) if t > 5.4 else (t / 1.14) ** 2
+        return min(self._car_ahead, stop + drive)
+
     def _spawn_prop(self):
         """The roadside object on the far kerb, just on the ego's side of the crossing
         line, so the adversary waiting just past its far end is hidden from the ego."""
@@ -815,7 +835,10 @@ class GlarePedestrianPopOut(_GlareScenario):
         return fits[int(abs(loc.x) + abs(loc.y)) % len(fits)]
 
     def _initialize_actors(self, config):
-        self._car, self._car_s = self._spawn_car(self._car_ahead, CAR_MODEL)
+        if self._source == 'prop' and self._kind != 'none':
+            self._spawn_prop()
+        ahead = self._car_ahead if self._source == 'car' else self._yield_ahead()
+        self._car, self._car_s = self._spawn_car(ahead, CAR_MODEL)
         self._second = None
         if self._second_gap > 0:
             behind = self._car_s + 2 * self._car.bounding_box.extent.x + self._second_gap
@@ -824,8 +847,6 @@ class GlarePedestrianPopOut(_GlareScenario):
         self.other_actors.append(self._car)
         if self._kind == 'none':
             return
-        if self._source == 'prop':
-            self._spawn_prop()
         # Spawn the adversary once at a spot like the one it will appear at, to
         # check it can stand there, then hide it until the release.
         first = self._place(self._oncoming_at(-self._release_dist).transform.location)
