@@ -14,6 +14,9 @@ Only driving cars glare. A vehicle counts as driving once it has moved faster
 than DRIVING_SPEED_MS at any point in the run, so a car stopped at a light
 that drove there still glares, a car pulling out of a parking spot starts
 glaring when it moves, and a parked car never glares, whatever its lights show.
+Cars of our own scenarios (role 'scenario no lights...') count as driving from
+the start: one may stand still for the whole run, like a car that has stopped
+for a pedestrian or waits at a junction, and its headlights must glare too.
 
 Headlights ($GLARE_HEADLIGHTS). Bench2Drive's night traffic mostly drives
 with its headlights off, so there is nothing to glare. With "low" (default) or
@@ -324,15 +327,16 @@ class GlareAgent(NpcAgent):
                 if vehicle.get_location().distance(ego) > HEADLIGHT_RADIUS_M:
                     continue
                 in_range += 1
+                own_lights = vehicle.attributes.get('role_name', '').startswith(OWN_LIGHTS_ROLE)
                 if vehicle.id not in self._driving_ids:
                     v = vehicle.get_velocity()
-                    if (v.x * v.x + v.y * v.y + v.z * v.z) ** 0.5 > DRIVING_SPEED_MS:
+                    if own_lights or (v.x * v.x + v.y * v.y + v.z * v.z) ** 0.5 > DRIVING_SPEED_MS:
                         self._driving_ids.add(vehicle.id)
                         self._parked_ids.discard(vehicle.id)
                     else:
                         self._parked_ids.add(vehicle.id)
                         continue
-                if wanted is None or vehicle.attributes.get('role_name', '').startswith(OWN_LIGHTS_ROLE):
+                if wanted is None or own_lights:
                     continue
                 if vehicle.id not in self._lit_ids:
                     self._tm.update_vehicle_lights(vehicle, False)
