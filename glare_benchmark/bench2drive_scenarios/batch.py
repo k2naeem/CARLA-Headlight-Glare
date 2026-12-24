@@ -73,7 +73,11 @@ def grade(run_dir):
            'meet': '%s %s' % tuple(info.get('meet', ('', ''))), 'in_lane_m': '', 'hidden': '',
            'run': os.path.basename(run_dir)}
 
+    events = read_events(run_dir)
+
     def result(name, why=''):
+        if events.get('street_lights_on', {}).get('lights') == 0:
+            why = ', '.join(filter(None, [why, 'no street lights here: as dark as unlit']))
         return dict(row, grade=name, why=why)
 
     if info.get('exit_status'):
@@ -82,7 +86,6 @@ def grade(run_dir):
         return result('FAILED', 'nothing recorded')
     checks = runner.summarize_run(run_dir, os.path.dirname(run_dir))
     row['hidden'] = '%d/%d' % (checks['road_user_hidden'], checks['road_user_steps'])
-    events = read_events(run_dir)
     if not checks['pass']:
         return result('FAILED', 'glare checks failed')
     if 'popout_start' not in events:
@@ -213,12 +216,12 @@ def in_turn(drafts):
     spots = {}
     for d in drafts:
         towns = spots.setdefault(d['town'], [])
-        spot = int(d['id']) % 1000
+        spot = int(d['id']) % 100      # the hundreds are the condition
         if spot not in towns:
             towns.append(spot)
     for towns in spots.values():
         towns.sort()
-    return sorted(drafts, key=lambda d: (spots[d['town']].index(int(d['id']) % 1000), d['town'], -int(d['id'])))
+    return sorted(drafts, key=lambda d: (spots[d['town']].index(int(d['id']) % 100), d['town'], -int(d['id'])))
 
 
 def cmd_run(args):
@@ -228,7 +231,7 @@ def cmd_run(args):
     folder = os.path.abspath(os.path.expanduser(args.folder))
     only = [v.strip() for v in args.only.split(',') if v.strip()]
     drafts = [s for s in runner.load_index() if s.get('family') == FAMILY and not s.get('conditions')
-              and (not only or s['id'] in only or s['id'][:2] in only)]
+              and (not only or any(s['id'].startswith(o) for o in only))]
     if not drafts:
         sys.exit('No drafts to run. Write some with custom_scenarios/make_routes.py.')
     os.makedirs(folder, exist_ok=True)
@@ -268,7 +271,7 @@ def cmd_run(args):
                 if not queue:
                     return
                 draft = queue.pop(0)
-                kind = draft['id'][:2]
+                kind = draft['id'][:3]         # setup and condition
                 grades = bad.get(kind, [])
                 skip = not draft.get('control') and len(grades) >= GIVE_UP_AFTER and set(grades) == {'BAD'}
             if skip:
@@ -352,7 +355,7 @@ def main():
     r = sub.add_parser('run', help='run every draft that is not done yet')
     r.add_argument('folder', help='where this batch is saved')
     r.add_argument('--gpus', default='1', help='comma-separated (default 1)')
-    r.add_argument('--only', default='', help='draft ids, or the first two digits of a type (94,86)')
+    r.add_argument('--only', default='', help='draft ids, or the first digits of a type (94,86; 942 for wet 94s)')
     r.add_argument('--hours', type=float, default=10.0, help='start no run after this long (default 10)')
     r.add_argument('--timeout', type=float, default=40.0, help='minutes before a run counts as hung (40)')
     r.add_argument('--min-free-gb', type=float, default=10.0,

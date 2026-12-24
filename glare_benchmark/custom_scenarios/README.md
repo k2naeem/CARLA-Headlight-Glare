@@ -207,8 +207,8 @@ The controls are tagged `control` in the catalogue and scored apart from the
 hazards. Each spot gets one control, in turn (`--all-controls` for every one at
 every spot). Every spot's pedestrian variants share one walker, a child at
 every fourth spot and an adult otherwise, and its object variants one object.
-A street-lit variant (93, 82) is only lit where the map has street lights near
-the spot: its run logs `"lights": 0` in `scenario_events.jsonl` where there are
+A street-lit variant (93, 82, or `lit` below) is only lit where the map has
+street lights near the spot: its run logs `street_lights_on` with `"lights": 0` in `scenario_events.jsonl` where there are
 none, and is then the same as the dark one.
 
 `--variants` makes only some of them, by name or by the first two digits of
@@ -216,6 +216,26 @@ their ids:
 
 ```bash
 python make_routes.py --towns Town01,Town12,Town13 --count 12 --variants 94,81,86,83,84,85,87,88
+```
+
+`--conditions` makes the three hazards (94, 86, 81) and one control per spot
+under other conditions, so that a dark, dry road does not itself stand for the
+hazard. A spot's three hazards get three different ones, its control one of
+those, and the id says which: 94105 is the two cars at spot 5, lit.
+
+| Hundreds | Condition | What changes |
+|---|---|---|
+| 1 | `lit` | street lights on |
+| 2 | `wet` | wet asphalt with puddles, no rain falling |
+| 3 | `high` | the oncoming cars on high beams |
+| 4 | `slow` | the pedestrian walks at 1.6 m/s instead of 2.5 |
+| 5 | `fast` | they run at 3.5 m/s (kerb and object setups only) |
+
+`--new-places` skips places within 250 m of one in the catalogue or in the
+current drafts:
+
+```bash
+python make_routes.py --towns Town01,Town12,Town13 --count 12 --conditions --new-places
 ```
 
 Then, from `../bench2drive_scenarios`:

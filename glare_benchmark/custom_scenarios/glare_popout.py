@@ -635,9 +635,21 @@ class _GlareScenario(BasicScenario):
         return lane_plan(self._oncoming_at(s), s + self._distance + 60.0)
 
     def _add_street_lights(self, parallel):
-        """With street_lights="off", keep the stretch's street lights off while `parallel` runs."""
+        """With street_lights="off", keep the stretch's street lights off while `parallel` runs;
+        with "on", just log how many there are (with none, the road is as dark as with "off")."""
+        here = self._meet_wp.transform.location
         if self._street_lights == 'off':
-            parallel.add_child(StreetLightsOff(self._meet_wp.transform.location, DARK_RADIUS_M))
+            parallel.add_child(StreetLightsOff(here, DARK_RADIUS_M))
+            return
+
+        def count():
+            lights = CarlaDataProvider.get_world().get_lightmanager().get_all_lights(carla.LightGroup.Street)
+            return {'lights': sum(light.location.distance(here) < DARK_RADIUS_M for light in lights),
+                    'radius_m': DARK_RADIUS_M}
+        log = py_trees.composites.Sequence(name='CountStreetLights')
+        log.add_child(LogEvent('street_lights_on', count))
+        log.add_child(Idle())                         # never finishes, so `parallel` runs on
+        parallel.add_child(log)
 
     def _create_test_criteria(self):
         if self.route_mode:
@@ -775,14 +787,14 @@ class GlarePedestrianPopOut(_GlareScenario):
         return self._cross_at + YIELD_GAP_M + self._car.bounding_box.extent.x
 
     def _yield_ahead(self):
-        """Where a yielding car starts on a wide road, in metres past the meet point.
+        """Where a yielding car starts, in metres past the meet point: car_ahead, or closer.
 
         The pedestrian sets off only once it stands. Across two or more oncoming lanes,
-        or a median, they need longer, so must set off sooner: the car then starts closer
-        to where it stops (at the least, it is standing there already). Worked out from
-        the full crossing for a control too, so its car moves just as the hazard's does."""
+        or a median, or at a slow walk, they need longer, so must set off sooner: the car
+        then starts closer to where it stops (at the least, it is standing there already).
+        Worked out from the full crossing for a control too, so its car moves just as the hazard's does."""
         stop = YIELD_GAP_M + CAR_HALF_M + self._cross_at
-        if len(self._oncoming_lanes) == 1 and self._median == 0:
+        if len(self._oncoming_lanes) == 1 and self._median == 0 and self._speed >= 2.5:
             return self._car_ahead
         ego_s = (self._distance + self._cross_at - CAR_HALF_M) / EGO_CRUISE_MS
         time_left = ego_s - self._start_left() / self._speed - self._arrive_before - 0.5
@@ -958,8 +970,12 @@ class GlarePedestrianPopOut(_GlareScenario):
             # Set off only once the yielding car stands, so it's never in their way.
             def ready():
                 return CarlaDataProvider.get_velocity(self._car) < 0.3
+        # A runner sets off later than a 2.5 m/s walker, so may wait that much longer.
+        max_wait = 8.0
+        if self._source != 'car' and self._speed > 2.5:
+            max_wait += self._walk_dist() * (1 / 2.5 - 1 / self._speed)
         step = StepIntoPath(self._adversary, ego, self._s, self._walk_dist(), self._speed, self._arrive_before,
-                            ready=ready)
+                            max_wait=max_wait, ready=ready)
         if self._second is not None:
             # Timed to be second_dist from the ego as the adversary steps out:
             # from there its lamps line up with the adversary mid-crossing.

@@ -106,6 +106,27 @@ VARIANTS = {
 # Variants with no hazard: the catalogue tags them 'control'.
 CONTROLS = ('PedestrianNoCrossDark', 'PedestrianPropNoCrossDark', 'PedestrianKerbNoCrossDark',
             'PedestrianGlareOnlyDark', 'PedestrianTwoCarsGlareOnlyDark')
+# --conditions: the same setups on another kind of night, so no one look (dark, dry, low
+# beams, one walking speed) stands for the hazard. Name: (added to the id, parameters,
+# weather). The number joins the spot's in the id: 94105 is 94005 lit, 94205 is it wet.
+CONDITIONS = {
+    'lit': (100, {'street_lights': 'on'}, {}),
+    # Wet asphalt with some puddles, no rain falling: headlights reflect off the road.
+    'wet': (200, {}, {'wetness': '80.0', 'precipitation_deposits': '50.0'}),
+    'high': (300, {'beams': 'high'}, {}),
+    'slow': (400, {'speed': 1.6}, {}),       # an unhurried walk; the default 2.5 is a brisk jog
+    'fast': (500, {'speed': 3.5}, {}),       # a run; not for a pedestrian beside the car, who
+                                             # would be in the lane within a second
+}
+# Which condition each setup gets, by spot: a spot's setups all differ, and lit and wet
+# come up most. Every control has a condition one of its spot's hazards has too, so the
+# condition never tells them apart.
+MIX = {
+    'car':  ('lit', 'wet', 'slow', 'lit', 'wet', 'high'),
+    'kerb': ('wet', 'lit', 'fast', 'high', 'slow', 'lit'),
+    'prop': ('fast', 'slow', 'lit', 'wet', 'lit', 'wet'),
+    'control': ('lit', 'wet', 'lit', 'wet', 'lit', 'high'),
+}
 # Who steps out and what they wait behind, varied by spot so every spot's variants
 # share one person and one object: a child at every fourth spot, adults otherwise.
 WALKERS = ('child', 'adult', 'adult', 'adult')
@@ -268,10 +289,28 @@ def walk(carla, wp, length, forward, step=2.0, max_turn=MAX_TURN_DEG, why=None, 
     return wp
 
 
+def used_places():
+    """{town: [(x, y), ...]} of every meeting point in the catalogue (retired ones too)
+    and in the current drafts, for --new-places."""
+    places = {}
+    index = os.path.join(ROUTES, 'index.json')
+    if os.path.exists(index):
+        with open(index, encoding='utf-8') as fh:
+            for draft in json.load(fh)['scenarios']:
+                if draft['family'] == FAMILY:
+                    places.setdefault(draft['town'], []).append(tuple(draft['meet']))
+    for path in glob.glob(os.path.join(os.path.dirname(HERE), 'catalogue', 'T*', '*', 'scenario.json')):
+        with open(path, encoding='utf-8') as fh:
+            saved = json.load(fh)
+        if saved['source'].get('meet'):
+            places.setdefault(saved['town'], []).append(tuple(saved['source']['meet']))
+    return places
+
+
 def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None, lanes=(1,),
-               straight_before=STRAIGHT_BEFORE_M):
+               straight_before=STRAIGHT_BEFORE_M, taken=()):
     """Up to `count` meet points M, spread over the map and at least MIN_SPACING_M
-    apart, sidewalks first.
+    apart, and from every (x, y) in `taken`, sidewalks first.
 
     The hazard part (STRAIGHT_BEFORE_M before M to STRAIGHT_AFTER_M after it) must
     be straight and two-way; the route's lead-in and end only need road to drive on.
@@ -328,7 +367,8 @@ def find_spots(carla, town_map, count, max_turn=MAX_TURN_DEG, why=None, lanes=(1
         pool = [c[-1] for c in candidates if c[-1]['sidewalk'] == want_sidewalk]
         for c in pool:
             loc = c['meet'].transform.location
-            gap[id(c)] = min((loc.distance(s['meet'].transform.location) for s in spots), default=float('inf'))
+            gap[id(c)] = min([loc.distance(s['meet'].transform.location) for s in spots]
+                             + [math.hypot(loc.x - x, loc.y - y) for x, y in taken], default=float('inf'))
         while pool and len(spots) < count:
             best = max(pool, key=lambda c: gap[id(c)])
             if gap[id(best)] < MIN_SPACING_M:
@@ -405,7 +445,7 @@ def position(parent, tag, wp, yaw=False):
     return ET.SubElement(parent, tag, attrs)
 
 
-def route_xml(route_id, town, scenario, params, spot, first):
+def route_xml(route_id, town, scenario, params, spot, first, weather=NIGHT):
     """The route file. `first` is where the route starts (spot['start'] or a
     point further back for a longer approach). The route's heading attribute is
     the stretch's own direction, which run.py --sun places the sun by, so a longer
@@ -427,7 +467,7 @@ def route_xml(route_id, town, scenario, params, spot, first):
         ET.SubElement(node, name, {'value': str(value)})
     weathers = ET.SubElement(route, 'weathers')
     for percent in ('0', '100'):
-        ET.SubElement(weathers, 'weather', dict(NIGHT, route_percentage=percent))
+        ET.SubElement(weathers, 'weather', dict(weather, route_percentage=percent))
     if hasattr(ET, 'indent'):         # Python 3.9+; older ones write it on one line
         ET.indent(routes)
     return ET.ElementTree(routes)
@@ -469,6 +509,11 @@ def main():
     ap.add_argument('--duration', default='%g,%g' % DURATION_S,
                     help='MIN,MAX estimated route duration in seconds, spread over the spots '
                          '(default %(default)s)')
+    ap.add_argument('--conditions', action='store_true',
+                    help='give each spot\'s setups other conditions, in turn: street lights on, a wet road, '
+                         'high beams, a slow or a fast walker (CONDITIONS, MIX)')
+    ap.add_argument('--new-places', action='store_true',
+                    help='skip places within %.0f m of one in the catalogue or the current drafts' % MIN_SPACING_M)
     args = ap.parse_args()
     low, high = durations(args.duration)
     try:
@@ -480,12 +525,15 @@ def main():
 
     carla, carla_root = carla_api(args.carla)
 
+    taken = used_places() if args.new_places else {}      # before the drafts are wiped
     out = os.path.join(ROUTES, FAMILY)
     if os.path.isdir(out):
         shutil.rmtree(out)
     os.makedirs(out)
 
     wanted = {v.strip() for v in args.variants.split(',') if v.strip()}
+    if args.conditions and not wanted:
+        wanted = {'94', '86', '81', '83', '84', '85', '87', '88'}      # the three hazards and the controls
     saved, k = [], 0
     for town in [t.strip() for t in args.towns.split(',') if t.strip()]:
         town_map = load_map(carla, carla_root, town)
@@ -494,7 +542,7 @@ def main():
             continue
         why = collections.Counter() if args.explain else None
         spots = find_spots(carla, town_map, args.count, args.max_bend, why, lanes,
-                           args.distance or STRAIGHT_BEFORE_M)
+                           args.distance or STRAIGHT_BEFORE_M, taken.get(town, ()))
         print('%-9s %d spot(s)' % (town, len(spots)))
         if why is not None:
             checked = why.pop('road points checked', 0)
@@ -503,11 +551,14 @@ def main():
                 print('            %6d  %s' % (n, reason))
         for spot in spots:
             k += 1
+            if args.conditions and k >= 100:
+                sys.exit('--conditions takes up to 99 spots in all; use a smaller --count')
             meet = spot['meet'].transform.location
             for variant, (scenario, first_id, params) in VARIANTS.items():
                 if wanted and variant not in wanted and str(first_id // 1000) not in wanted:
                     continue
-                if variant in CONTROLS and not args.all_controls:
+                is_control = variant in CONTROLS
+                if is_control and not args.all_controls:
                     picked = [c for c in CONTROLS if not wanted or c in wanted
                               or str(VARIANTS[c][1] // 1000) in wanted]
                     if variant != picked[k % len(picked)]:
@@ -519,10 +570,21 @@ def main():
                 if args.distance and scenario != 'GlarePedestrianPopOut':
                     continue                                   # the overtakes keep their own layout
                 if scenario == 'GlarePedestrianPopOut' and params.get('adversary') != 'none':
-                    params = dict(params, walker=WALKERS[k % len(WALKERS)])
+                    # With --conditions, shifted every six spots so children get every condition.
+                    shift = (k - 1) // len(MIX['car']) if args.conditions else 0
+                    params = dict(params, walker=WALKERS[(k + shift) % len(WALKERS)])
                     if params.get('source') == 'prop':
-                        params['prop'] = PROPS[k % len(PROPS)]
-                route_id = first_id + k
+                        params['prop'] = PROPS[(k + shift) % len(PROPS)]
+                route_id, condition, weather = first_id + k, None, NIGHT
+                if args.conditions:
+                    if scenario != 'GlarePedestrianPopOut':
+                        continue                                   # the pedestrian setups only
+                    turn = MIX['control' if is_control else params.get('source', 'car')]
+                    condition = turn[(k - 1) % len(turn)]
+                    offset, changes, sky = CONDITIONS[condition]
+                    route_id += offset
+                    params, weather = dict(params, **changes), dict(NIGHT, **sky)
+                    variant = variant.replace('Dark', '') + condition.capitalize()
                 name = '%d_%s_%s' % (route_id, variant, town)
                 path = os.path.join(out, name + '.xml')
                 distance = float(params['distance'])
@@ -533,12 +595,13 @@ def main():
                 first, walked = extend_back(spot['start'], extra)
                 approach = base + walked
                 duration = estimate_s(approach + distance + AFTER_M)
-                route_xml(route_id, town, scenario, params, spot, first if walked else spot['start']).write(
+                route_xml(route_id, town, scenario, params, spot,
+                          first if walked else spot['start'], weather).write(
                     path, encoding='utf-8', xml_declaration=True)
                 topic = next(t for prefix, t in TOPIC.items() if variant.startswith(prefix))
                 saved.append({'id': str(route_id), 'name': name, 'family': FAMILY, 'scenario': scenario,
                               'variant': variant, 'topic': topic, 'sun_offset': 0.0,
-                              'control': variant in CONTROLS,
+                              'control': is_control, 'condition': condition,
                               'town': town, 'file': os.path.relpath(path, ROUTES),
                               'meet': [round(meet.x, 1), round(meet.y, 1)], 'sidewalk': spot['sidewalk'],
                               'lanes': spot['lanes'], 'median_m': spot['median'],

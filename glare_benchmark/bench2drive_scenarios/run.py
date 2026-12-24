@@ -349,11 +349,14 @@ def sun_route(route_file, run_dir, altitude, offset, fixed_azimuth=None):
     for route in tree.getroot().iter('route'):
         heading = route_heading(route)
         azimuth = azimuth_for_yaw(heading + offset) if fixed_azimuth is None else fixed_azimuth
+        sky = dict(SUN_WEATHER)
         for old in route.findall('weathers'):
+            if route.get('heading') is not None:       # one of ours: a wet road stays wet by day
+                sky.update({k: w.get(k) for w in old for k in ('wetness', 'precipitation_deposits') if w.get(k)})
             route.remove(old)
         weathers = ET.SubElement(route, 'weathers')
         for percent in ('0', '100'):                   # the same at both ends: it never changes
-            ET.SubElement(weathers, 'weather', dict(SUN_WEATHER, route_percentage=percent,
+            ET.SubElement(weathers, 'weather', dict(sky, route_percentage=percent,
                                                     sun_altitude_angle='%.2f' % altitude,
                                                     sun_azimuth_angle='%.2f' % azimuth))
         placed.append(dict(route=route.get('id'), heading=round(heading, 1), azimuth=round(azimuth, 1)))
