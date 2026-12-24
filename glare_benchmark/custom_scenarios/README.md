@@ -316,6 +316,44 @@ the index's `sun_offset` says where.
 This scenario has not been run yet: watch the first NPC runs for where the
 pedestrian and the waiting car end up before keeping any.
 
+## Car pulls out of a side road (catalogue topic T13)
+
+`GlareSideRoadPullOut`: the ego drives straight on through a junction where it
+has priority. An oncoming car has stopped just past the side road on the left,
+signalling left as if waiting to turn into a driveway, so its headlights face
+the ego. A second car waits at the edge of that side road, behind the first
+one's glare. It pulls out to turn left into the ego's lane, its driver notices
+the ego and stops across the lane for 1.5 s, then drives on.
+
+| Variant | Ids | What happens |
+|---|---|---|
+| `SideRoad` | 71xxx | The car pulls out: the hazard |
+| `SideRoadStays` | 72xxx | Control: it waits and never pulls out |
+| `SideRoadNobody` | 73xxx | Control: the stopped car's glare, nobody on the side road |
+
+The third digit is the condition (0 dark, 1 lit, 2 wet, 3 high beams) and the
+last two are the spot. A spot's hazard and control share one condition, car
+and speed, so none of those gives the hazard away.
+
+```bash
+python make_side_road_routes.py --towns Town12,Town13 --count 1 --explain
+```
+
+`--explain` prints why junctions were turned down. If too few are left, try
+`--distance 50`. Then, from `../bench2drive_scenarios`:
+
+```bash
+python batch.py run ~/glare_runs/t13_smoke --family side_road --gpus 1,2
+```
+
+The hidden count in the report runs from when the car sets off until its front
+enters the ego's lane. `GOOD` means the timing worked and glare hid the car for
+at least a third of those steps.
+
+This scenario has only been tested on a made-up junction without CARLA. Watch
+the first runs for where both cars stand, whether the car clears the stopped
+one as it turns, and whether other traffic gets in the way.
+
 ## Route length
 
 Only the approach before the hazard varies; the hazard starts by distance, so

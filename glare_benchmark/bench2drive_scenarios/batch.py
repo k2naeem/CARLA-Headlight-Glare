@@ -1,6 +1,7 @@
 """Run many draft scenarios unattended on several GPUs, and grade each run.
 
     python batch.py run ~/glare_runs/urban1 --gpus 1,2 --hours 10
+    python batch.py run ~/glare_runs/t13 --family side_road     # T13: a car out of a side road
     python batch.py report ~/glare_runs/urban1          # any time, also while it runs
 
 `run` takes every draft of custom_scenarios/routes (or --only 94,86 for some
@@ -22,6 +23,9 @@ timing, the rest of that type is skipped. The route files are copied to
     CONTROL  a control whose events are as they should be
     FAILED   the run crashed or its glare checks failed (see run.log)
 
+For the side-road drafts it is the same with the car that pulls out, and the share is
+counted from when it sets off until its front enters the ego's lane.
+
 The grades only sort the videos; watch one before keeping its scenario.
 """
 import argparse
@@ -38,9 +42,10 @@ import time
 import run as runner
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FAMILY = 'glare_popout'
+FAMILIES = ('glare_popout', 'side_road')    # make_routes.py's drafts, make_side_road_routes.py's
 FIRST_PORT, FIRST_TM_PORT = 30000, 50000    # the first GPU's; each next one 1000 higher
 IN_LANE_M = 10.0          # ego to pedestrian, centre to centre, as they enter its lane
+PULL_OUT_M = (1.0, 20.0)  # ego's front to the conflict point, as the side-road car enters its lane
 HIDDEN_STEPS, HIDDEN_SHARE = 5, 0.33
 GIVE_UP_AFTER = 3         # hazard runs of a type, all BAD
 MIN_DISK_GB = 20
@@ -62,6 +67,41 @@ def read_events(run_dir):
         return {}
     with open(path, encoding='utf-8') as fh:
         return {e['event']: e for e in map(json.loads, filter(str.strip, fh))}
+
+
+def pull_out_hidden(run_dir, events):
+    """(steps the glare hides the car that pulls out, steps it is in view and stands out in the
+    clean frame), from when it sets off until its front enters the ego's lane."""
+    path = os.path.join(run_dir, 'hazard_glare.jsonl')
+    if not os.path.exists(path):
+        return 0, 0
+    first, last = events['pullout_start']['frame'], events['pullout_in_lane']['frame']
+    with open(path, encoding='utf-8') as fh:
+        steps = [e for e in map(json.loads, filter(str.strip, fh))
+                 if first <= e['frame'] <= last and e['pixels'] and e['visible_clean']]
+    return sum(e['glare_occluded'] for e in steps), len(steps)
+
+
+def grade_pull_out(events, control, run_dir):
+    """(grade, why, the ego's distance as the car enters its lane, hidden steps) of a side-road run."""
+    if 'side_road_ready' not in events:
+        return 'FAILED', 'the scenario never started', '', ''
+    if control:
+        if 'pullout_stayed' not in events:
+            return 'CHECK', 'the ego never got past the side road', '', ''
+        return 'CONTROL', '', '', ''
+    if 'pullout_in_lane' not in events:
+        return 'BAD', 'the car never entered the lane', '', ''
+    gap = events['pullout_in_lane']['ego_gap_m']
+    hidden, seen = pull_out_hidden(run_dir, events)
+    share = '%d/%d' % (hidden, seen)
+    if gap < PULL_OUT_M[0]:
+        return 'BAD', 'the ego was there or past as the car entered the lane', gap, share
+    if gap > PULL_OUT_M[1]:
+        return 'BAD', 'the ego was not close as the car entered the lane', gap, share
+    if hidden < HIDDEN_STEPS or hidden < HIDDEN_SHARE * seen:
+        return 'CHECK', 'the glare hides little', gap, share
+    return 'GOOD', '', gap, share
 
 
 def grade(run_dir):
@@ -88,6 +128,9 @@ def grade(run_dir):
     row['hidden'] = '%d/%d' % (checks['road_user_hidden'], checks['road_user_steps'])
     if not checks['pass']:
         return result('FAILED', 'glare checks failed')
+    if info.get('family') == 'side_road':
+        name, why, row['in_lane_m'], row['hidden'] = grade_pull_out(events, info.get('control'), run_dir)
+        return result(name, why)
     if 'popout_start' not in events:
         return result('FAILED', 'the scenario never started')
     if info.get('control'):
@@ -230,10 +273,11 @@ def cmd_run(args):
             sys.exit('%s is not set to a folder in this window (see README.md).' % name)
     folder = os.path.abspath(os.path.expanduser(args.folder))
     only = [v.strip() for v in args.only.split(',') if v.strip()]
-    drafts = [s for s in runner.load_index() if s.get('family') == FAMILY and not s.get('conditions')
+    drafts = [s for s in runner.load_index() if s.get('family') == args.family and not s.get('conditions')
               and (not only or any(s['id'].startswith(o) for o in only))]
     if not drafts:
-        sys.exit('No drafts to run. Write some with custom_scenarios/make_routes.py.')
+        sys.exit('No %s drafts to run. Write some with custom_scenarios/%s.'
+                 % (args.family, 'make_side_road_routes.py' if args.family == 'side_road' else 'make_routes.py'))
     os.makedirs(folder, exist_ok=True)
 
     # The folder belongs to one set of drafts: an id means another place after make_routes.py.
@@ -341,7 +385,10 @@ def cmd_report(args):
     index = os.path.join(folder, 'routes', 'index.json')
     if os.path.exists(index):
         with open(index, encoding='utf-8') as fh:
-            ids = [d['id'] for d in json.load(fh)['scenarios'] if d.get('family') == FAMILY]
+            drafts = json.load(fh)['scenarios']
+        ran = {r['id'] for r in rows}
+        families = {d['family'] for d in drafts if d['id'] in ran}
+        ids = [d['id'] for d in drafts if d['family'] in families]
         left = [i for i in ids if i not in {r['id'] for r in rows}]
         if left:
             print('%d draft(s) with no finished run (not reached, skipped or crashed): %s' % (len(left), ' '.join(left)))
@@ -354,6 +401,7 @@ def main():
     sub.required = True
     r = sub.add_parser('run', help='run every draft that is not done yet')
     r.add_argument('folder', help='where this batch is saved')
+    r.add_argument('--family', choices=FAMILIES, default=FAMILIES[0], help='which drafts (default %(default)s)')
     r.add_argument('--gpus', default='1', help='comma-separated (default 1)')
     r.add_argument('--only', default='', help='draft ids, or the first digits of a type (94,86; 942 for wet 94s)')
     r.add_argument('--hours', type=float, default=10.0, help='start no run after this long (default 10)')

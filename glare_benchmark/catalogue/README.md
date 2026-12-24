@@ -12,6 +12,9 @@ year, is the same test.
    python make_turn_routes.py          # T01: left turns onto a crosswalk
    ```
    ```bash
+   python make_side_road_routes.py     # T13: a car pulls out of a side road (71xxx–73xxx)
+   ```
+   ```bash
    python make_routes.py               # T03 pedestrian steps out, T07 overtake (91xxx–98xxx)
    ```
    Drafts land in `../custom_scenarios/routes/` and may change whenever they
@@ -73,5 +76,6 @@ runs by its id.
 
 `python catalogue.py topics` lists them. Built so far: T01 (crosswalk during
 a left turn, `GlareTurnCrosswalk`), T03 (pedestrian steps out mid-block,
-`GlarePedestrianPopOut`) and T07 (overtake into the ego's lane,
-`GlareOncomingOvertake`). The others are planned.
+`GlarePedestrianPopOut`), T07 (overtake into the ego's lane,
+`GlareOncomingOvertake`) and T13 (car pulls out of a side road,
+`GlareSideRoadPullOut`). The others are planned.

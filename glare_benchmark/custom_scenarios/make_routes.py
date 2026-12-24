@@ -172,7 +172,7 @@ def save_index(family, entries):
         with open(path, encoding='utf-8') as fh:
             kept = [s for s in json.load(fh)['scenarios'] if s['family'] != family]
     with open(path, 'w', encoding='utf-8') as fh:
-        json.dump({'source': 'custom_scenarios/make_routes.py and make_turn_routes.py',
+        json.dump({'source': 'custom_scenarios/make_*routes.py',
                    'scenarios': kept + entries}, fh, indent=1)
 
 
@@ -289,17 +289,17 @@ def walk(carla, wp, length, forward, step=2.0, max_turn=MAX_TURN_DEG, why=None, 
     return wp
 
 
-def used_places():
-    """{town: [(x, y), ...]} of every meeting point in the catalogue (retired ones too)
-    and in the current drafts, for --new-places."""
+def used_places(family=FAMILY, topic='T*'):
+    """{town: [(x, y), ...]} of every meeting point in the catalogue (retired ones too;
+    of one topic, if given) and in `family`'s current drafts, for --new-places."""
     places = {}
     index = os.path.join(ROUTES, 'index.json')
     if os.path.exists(index):
         with open(index, encoding='utf-8') as fh:
             for draft in json.load(fh)['scenarios']:
-                if draft['family'] == FAMILY:
+                if draft['family'] == family:
                     places.setdefault(draft['town'], []).append(tuple(draft['meet']))
-    for path in glob.glob(os.path.join(os.path.dirname(HERE), 'catalogue', 'T*', '*', 'scenario.json')):
+    for path in glob.glob(os.path.join(os.path.dirname(HERE), 'catalogue', topic, '*', 'scenario.json')):
         with open(path, encoding='utf-8') as fh:
             saved = json.load(fh)
         if saved['source'].get('meet'):

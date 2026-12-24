@@ -1,7 +1,7 @@
 """GlareBench's catalogue: save the scenarios you like, for good.
 
-Draft routes come from ../custom_scenarios/make_routes.py (T03, T07) and
-make_turn_routes.py (T01). They can change whenever they are regenerated.
+Draft routes come from ../custom_scenarios/make_routes.py (T03, T07),
+make_turn_routes.py (T01) and make_side_road_routes.py (T13). They can change whenever they are regenerated.
 Watch a draft, and if you like it, keep it:
 
     python catalogue.py topics                    # the topics and their codes

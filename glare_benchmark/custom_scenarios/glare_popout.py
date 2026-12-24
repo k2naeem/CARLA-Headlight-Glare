@@ -56,6 +56,15 @@ GlareTurnCrosswalk
     road the ego turns into, so the same crossing is under the sun.
     custom_scenarios/make_turn_routes.py finds the junctions.
 
+GlareSideRoadPullOut
+    Topic T13 of the catalogue: the ego drives straight on through a junction it
+    has priority at. An oncoming car has stopped just past the side road on the
+    left, as if waiting to turn into a driveway, its headlights facing the ego. A
+    second car pulls out of that side road behind it and turns left into the
+    ego's lane, coming out from behind the first car and its glare. Its driver then
+    notices the ego and stops across the lane for a moment before driving on.
+    custom_scenarios/make_side_road_routes.py finds the junctions.
+
 The oncoming cars drive a fixed plan with their own headlights on (low or
 high beams), so they glare under any --headlights mode, and the role name
 'scenario no lights' keeps the leaderboard's lights behaviour from switching them
@@ -95,7 +104,10 @@ from srunner.scenariomanager.scenarioatomics.atomic_trigger_conditions import (D
                                                                                InTriggerDistanceToLocation,
                                                                                InTriggerDistanceToVehicle)
 from srunner.scenarios.basic_scenario import BasicScenario
-from srunner.tools.background_manager import ChangeOppositeBehavior, ChangeRoadBehavior, LeaveSpaceInFront
+from srunner.tools.background_manager import (ChangeOppositeBehavior,
+                                             ChangeRoadBehavior,
+                                             HandleJunctionScenario,
+                                             LeaveSpaceInFront)
 
 BEAMS = {
     'low': carla.VehicleLightState.Position | carla.VehicleLightState.LowBeam,
@@ -356,6 +368,23 @@ class StreetLightsOff(AtomicBehavior):
         if self._lights:
             self._manager.turn_off(self._lights)
         return py_trees.common.Status.RUNNING
+
+
+def add_street_lights(parallel, here, setting):
+    """With setting "off", keep the street lights around `here` off while `parallel` runs;
+    with "on", just log how many there are (with none, the road is as dark as with "off")."""
+    if setting == 'off':
+        parallel.add_child(StreetLightsOff(here, DARK_RADIUS_M))
+        return
+
+    def count():
+        lights = CarlaDataProvider.get_world().get_lightmanager().get_all_lights(carla.LightGroup.Street)
+        return {'lights': sum(light.location.distance(here) < DARK_RADIUS_M for light in lights),
+                'radius_m': DARK_RADIUS_M}
+    log = py_trees.composites.Sequence(name='CountStreetLights')
+    log.add_child(LogEvent('street_lights_on', count))
+    log.add_child(Idle())                             # never finishes, so `parallel` runs on
+    parallel.add_child(log)
 
 
 class StepIntoPath(AtomicBehavior):
@@ -635,21 +664,7 @@ class _GlareScenario(BasicScenario):
         return lane_plan(self._oncoming_at(s), s + self._distance + 60.0)
 
     def _add_street_lights(self, parallel):
-        """With street_lights="off", keep the stretch's street lights off while `parallel` runs;
-        with "on", just log how many there are (with none, the road is as dark as with "off")."""
-        here = self._meet_wp.transform.location
-        if self._street_lights == 'off':
-            parallel.add_child(StreetLightsOff(here, DARK_RADIUS_M))
-            return
-
-        def count():
-            lights = CarlaDataProvider.get_world().get_lightmanager().get_all_lights(carla.LightGroup.Street)
-            return {'lights': sum(light.location.distance(here) < DARK_RADIUS_M for light in lights),
-                    'radius_m': DARK_RADIUS_M}
-        log = py_trees.composites.Sequence(name='CountStreetLights')
-        log.add_child(LogEvent('street_lights_on', count))
-        log.add_child(Idle())                         # never finishes, so `parallel` runs on
-        parallel.add_child(log)
+        add_street_lights(parallel, self._meet_wp.transform.location, self._street_lights)
 
     def _create_test_criteria(self):
         if self.route_mode:
@@ -1140,10 +1155,26 @@ class CrossWhenEgoNear(AtomicBehavior):
         return py_trees.common.Status.RUNNING
 
 
+def path_through(start_wp, exit_wp, step=1.0, limit=60.0):
+    """The waypoints, `step` metres apart, from start_wp (on a road into a junction) through
+    the junction to the first one on exit_wp's lane, taking the right branch where lanes fork."""
+    ends = [[start_wp]]
+    while ends:
+        path = ends.pop()
+        wp = path[-1]
+        if not wp.is_junction and (wp.road_id, wp.lane_id) == (exit_wp.road_id, exit_wp.lane_id):
+            return path
+        left_it = len(path) > 1 and path[-2].is_junction and not wp.is_junction
+        if not left_it and len(path) * step < limit:
+            ends += [path + [found] for found in wp.next(step)]
+    raise ValueError('no lane from %s through the junction to %s'
+                     % (start_wp.transform.location, exit_wp.transform.location))
+
+
 def point_parameter(config, name):
     """A route-file position like <exit_point x="1" y="2" z="0"/>, as a carla.Location."""
     if name not in config.other_parameters:
-        raise ValueError("the route file needs <%s x= y= z=/> (make_turn_routes.py writes it)" % name)
+        raise ValueError("the route file needs <%s x= y= z=/> (its route generator writes it)" % name)
     p = config.other_parameters[name]
     return carla.Location(x=float(p['x']), y=float(p['y']), z=float(p.get('z', 0.0)))
 
@@ -1283,6 +1314,295 @@ class GlareTurnCrosswalk(BasicScenario):
         root.add_child(ActorDestroy(self._walker))
         if self._car is not None:
             root.add_child(ActorDestroy(self._car))
+        return root
+
+    def _create_test_criteria(self):
+        if self.route_mode:
+            return []
+        return [CollisionTest(self.ego_vehicles[0])]
+
+    def __del__(self):
+        self.remove_all_actors()
+
+
+class PullOut(AtomicBehavior):
+    """A car waiting on a side road pulls out along `path` into the ego's lane, then drives on in it.
+
+    It sets off once the ego's time to reach the conflict point (`gap()` metres over
+    its speed) is down to the car's own time to get its front there, plus `arrive_before`
+    seconds. If the ego stands still for `max_wait` seconds, or never comes, it pulls out
+    anyway. It turns at `speed` m/s. With `hesitate` > 0 its driver notices the ego: it brakes
+    once its front is REACH_M into the ego's lane, stands across it for that many seconds,
+    then goes on. It speeds up to `drive_off` once it is wholly in the ego's lane. Never
+    finishes on its own.
+    """
+
+    ACCEL = 2.5       # assumed pulling away, m/s^2, to work out when to set off
+    REACH_M = 1.0     # how far into the ego's lane its front is when a hesitating driver brakes
+
+    def __init__(self, actor, ego, path, to_lane, gap, state_fn, lights, speed, drive_off, arrive_before,
+                 hesitate, max_wait=6.0, name='PullOut'):
+        super().__init__(name, actor)
+        self._ego = ego
+        self._path = path
+        self._to_lane = to_lane              # metres it drives until its front enters the ego's lane
+        self._gap = gap
+        self._state_fn = state_fn
+        self._lights = lights
+        self._speed = speed
+        self._drive_off = drive_off
+        self._arrive_before = arrive_before
+        self._hesitate = hesitate
+        self._max_wait = max_wait
+        self._go_on_at = None                # when a hesitating driver drives on
+        self._planner = None
+        self._stood_since = None
+        self._last = None
+        self._driven = 0.0
+        self._in_lane = self._turned = False
+
+    def seconds_needed(self):
+        """Seconds to drive to_lane metres from a standstill at ACCEL up to `speed`."""
+        run_up = self._speed ** 2 / (2.0 * self.ACCEL)
+        if self._to_lane <= run_up:
+            return math.sqrt(2.0 * self._to_lane / self.ACCEL)
+        return self._speed / self.ACCEL + (self._to_lane - run_up) / self._speed
+
+    def _time_to_go(self):
+        speed = CarlaDataProvider.get_velocity(self._ego)
+        now = GameTime.get_time()
+        if speed > 0.5:
+            self._stood_since = None
+        elif self._stood_since is None:
+            self._stood_since = now
+        if self._stood_since is not None and now - self._stood_since >= self._max_wait:
+            return True
+        return self._gap() / max(speed, 0.1) <= self.seconds_needed() + self._arrive_before
+
+    def update(self):
+        self._actor.set_light_state(carla.VehicleLightState(self._lights))
+        location = CarlaDataProvider.get_location(self._actor)
+        if self._planner is None:
+            if not self._time_to_go():
+                self._actor.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0, hand_brake=True))
+                return py_trees.common.Status.RUNNING
+            self._planner = planner(self._actor)
+            self._planner.set_global_plan([(w, RoadOption.LANEFOLLOW) for w in self._path])
+            self._last = location
+            log_event('pullout_start', needed_s=round(self.seconds_needed(), 2), **self._state_fn())
+        self._driven += location.distance(self._last)
+        self._last = location
+        if not self._in_lane and self._driven >= self._to_lane:
+            self._in_lane = True
+            log_event('pullout_in_lane', **self._state_fn())
+        now = GameTime.get_time()
+        if self._hesitate > 0 and self._go_on_at is None and self._driven >= self._to_lane + self.REACH_M:
+            self._go_on_at = now + self._hesitate
+            log_event('pullout_hesitates', **self._state_fn())
+        if self._go_on_at is not None and now < self._go_on_at:
+            self._actor.apply_control(carla.VehicleControl(throttle=0.0, brake=0.8))
+            return py_trees.common.Status.RUNNING
+        if not self._turned and self._driven >= self._to_lane + 2.0 * self._actor.bounding_box.extent.x + 2.0:
+            self._turned = True
+            log_event('pullout_turned', **self._state_fn())
+        self._planner.set_speed((self._drive_off if self._turned else self._speed) * 3.6)
+        self._actor.apply_control(self._planner.run_step())
+        return py_trees.common.Status.RUNNING
+
+
+class GlareSideRoadPullOut(BasicScenario):
+    """A car pulls out of a side road into the ego's path, out of a stopped oncoming car's headlights.
+
+    Parameters (route file; the three points are required, the rest optional):
+        entry_point   where the ego's lane enters the junction
+        exit_point    where the ego's lane goes on past it
+        side_point    where the side road's lane, on the ego's left, enters it
+        hazard        'pull_out': the side-road car pulls out; 'stay': it waits where it is
+                      (a control); 'none': no car on the side road (a control) (pull_out)
+        hazard_model  its blueprint (vehicle.audi.tt)
+        hazard_color  its colour, 'r,g,b' (60,60,65)
+        hazard_lights its headlights, 'on' or 'off' (on)
+        speed         its speed while it turns, m/s (4)
+        drive_off     its speed once in the ego's lane, m/s (6)
+        arrive_before seconds before the ego would get there that its front enters the ego's lane (1.2)
+        hesitate      seconds it stands across the ego's lane, its driver having braked; 0: it doesn't (1.5)
+        glare_car     'on': a lit car stands in the oncoming lane just past the side road; 'off' (on)
+        edge_gap      the side-road car waits with its front this far short of the oncoming lanes, m (1)
+        car_gap       the room between that car's rear and the side-road car's path, m (1.5)
+        street_lights 'on' (the leaderboard's default) or 'off' around the junction (on)
+        beams         the stopped car's 'low' or 'high' beams (low)
+
+    Events: side_road_ready (both cars in place), pullout_start, pullout_in_lane (its front
+    enters the ego's lane), pullout_hesitates, pullout_turned, or for a control pullout_stayed once the ego is past.
+    ego_gap_m is from the ego's front bumper to the conflict point. The side-road car has
+    HAZARD_ROLE, so the glare agent labels how hidden it is.
+    """
+
+    CAR_HALF_WIDTH_M = 1.0
+
+    def __init__(self, world, ego_vehicles, config, randomize=False, debug_mode=False,
+                 criteria_enable=True, timeout=90):
+        self._map = CarlaDataProvider.get_map()
+        self._trigger = config.trigger_points[0].location
+        self._entry_wp = self._map.get_waypoint(point_parameter(config, 'entry_point'))
+        self._exit_wp = self._map.get_waypoint(point_parameter(config, 'exit_point'))
+        self._side_wp = self._map.get_waypoint(point_parameter(config, 'side_point'))
+        self._hazard_mode = get_value_parameter(config, 'hazard', str, 'pull_out')
+        self._hazard_model = get_value_parameter(config, 'hazard_model', str, 'vehicle.audi.tt')
+        self._hazard_color = get_value_parameter(config, 'hazard_color', str, '60,60,65')
+        hazard_lights = get_value_parameter(config, 'hazard_lights', str, 'on')
+        self._speed = get_value_parameter(config, 'speed', float, 4.0)
+        self._drive_off = get_value_parameter(config, 'drive_off', float, 6.0)
+        self._arrive_before = get_value_parameter(config, 'arrive_before', float, 1.2)
+        self._hesitate = get_value_parameter(config, 'hesitate', float, 1.5)
+        self._glare_car = get_value_parameter(config, 'glare_car', str, 'on')
+        self._car_gap = get_value_parameter(config, 'car_gap', float, 1.5)
+        self._edge_gap = get_value_parameter(config, 'edge_gap', float, 1.0)
+        self._street_lights = get_value_parameter(config, 'street_lights', str, 'on')
+        beams = get_value_parameter(config, 'beams', str, 'low')
+        for name, value, allowed in (('hazard', self._hazard_mode, ('pull_out', 'stay', 'none')),
+                                     ('hazard_lights', hazard_lights, ('on', 'off')),
+                                     ('glare_car', self._glare_car, ('on', 'off')),
+                                     ('street_lights', self._street_lights, ('on', 'off')),
+                                     ('beams', beams, tuple(BEAMS))):
+            if value not in allowed:
+                raise ValueError('%r must be %s, not %r' % (name, ' or '.join(map(repr, allowed)), value))
+        # The stopped car signals left, as a car waiting to turn would.
+        self._lights = BEAMS[beams] | carla.VehicleLightState.LeftBlinker
+        self._hazard_lights = BEAMS['low'] if hazard_lights == 'on' else carla.VehicleLightState.NONE
+        self._car = self._hazard = None
+        self._layout()
+        self.timeout = timeout
+        super().__init__('GlareSideRoadPullOut', ego_vehicles, config, world, debug_mode,
+                         criteria_enable=criteria_enable)
+
+    # Positions are (s, side): metres along the ego's straight way through the junction
+    # from entry_point, and metres right of its lane's centre there (left is negative).
+
+    def _place(self, location):
+        o, e = self._entry_wp.transform.location, self._exit_wp.transform.location
+        length = math.hypot(e.x - o.x, e.y - o.y)
+        fx, fy = (e.x - o.x) / length, (e.y - o.y) / length
+        dx, dy = location.x - o.x, location.y - o.y
+        return dx * fx + dy * fy, dy * fx - dx * fy
+
+    def _layout(self):
+        """The side-road car's path, where it enters the ego's lane, and where the stopped car stands."""
+        lanes, median = oncoming_lanes(self._entry_wp)
+        self._oncoming_wp = lanes[0]
+        half = self._entry_wp.lane_width / 2.0
+        near_edge = -(half + sum(w.lane_width for w in same_way_lanes_left(self._entry_wp)) + median)
+        self._oncoming_side = near_edge - lanes[0].lane_width / 2.0
+        far_edge = near_edge - sum(w.lane_width for w in lanes)
+        # Its whole way, from far enough back on the side road to hold it, through the junction.
+        path = path_through(along(self._side_wp, -8.0), self._exit_wp)
+        self._path = path + [w for w, _ in lane_plan(path[-1], 160.0)][1:]
+        places = [self._place(w.transform.location) for w in path]
+        # path[self._wait] is where its front waits, path[self._entering] where it enters the ego's lane.
+        self._wait = next((i for i, (_, side) in enumerate(places) if side >= far_edge - self._edge_gap), 0)
+        self._entering = next((i for i, (_, side) in enumerate(places) if side >= -half), 0)
+        if not 5 <= self._wait < self._entering:
+            raise ValueError("the side road's lane does not come in from the ego's left at %s"
+                             % self._side_wp.transform.location)
+        self._conflict_s = places[self._entering][0]
+        # The stopped car stands clear of the part of that path that crosses its lane.
+        reach = 2.0 * self.CAR_HALF_WIDTH_M + 0.5
+        across = [s for s, side in places if abs(side - self._oncoming_side) <= reach]
+        self._car_s = (min(across or [self._conflict_s]) - self.CAR_HALF_WIDTH_M - self._car_gap - CAR_HALF_M)
+
+    def _car_transform(self):
+        """The stopped car's place: in the oncoming lane beside the ego's, or, where that is
+        still inside the junction, in line with it."""
+        if self._car_s <= 0.0:
+            return along(self._oncoming_wp, -self._car_s).transform
+        o, e = self._entry_wp.transform.location, self._exit_wp.transform.location
+        yaw = math.atan2(e.y - o.y, e.x - o.x)
+        fx, fy = math.cos(yaw), math.sin(yaw)
+        location = carla.Location(x=o.x + fx * self._car_s - fy * self._oncoming_side,
+                                  y=o.y + fy * self._car_s + fx * self._oncoming_side, z=o.z)
+        location.z = self._map.get_waypoint(location).transform.location.z
+        return carla.Transform(location, carla.Rotation(yaw=math.degrees(yaw) + 180.0))
+
+    def _spawn(self, model, transform, role, lights, color=None):
+        for lift in (0.3, 0.6, 1.0):          # a little above the road, so it never starts inside it
+            at = carla.Transform(carla.Location(x=transform.location.x, y=transform.location.y,
+                                                z=transform.location.z + lift), transform.rotation)
+            car = CarlaDataProvider.request_new_actor(model, at, rolename=role, color=color)
+            if car is not None:
+                car.set_light_state(carla.VehicleLightState(lights))
+                car.apply_control(carla.VehicleControl(throttle=0.0, brake=1.0, hand_brake=True))
+                self.other_actors.append(car)
+                return car
+        raise ValueError('could not spawn %s at %s' % (model, transform.location))
+
+    def _initialize_actors(self, config):
+        self._to_lane = 0.0
+        if self._glare_car == 'on':
+            self._car = self._spawn(CAR_MODEL, self._car_transform(), ROLE, self._lights)
+        if self._hazard_mode != 'none':
+            # Path points are about 1 m apart; its length is only known once it is spawned.
+            back = self._wait - int(round(CAR_HALF_M))
+            self._hazard = self._spawn(self._hazard_model, self._path[back].transform, HAZARD_ROLE,
+                                       self._hazard_lights, self._hazard_color)
+            self._path = self._path[back:]
+            points = [w.transform.location for w in self._path[:self._entering - back + 1]]
+            self._to_lane = (sum(a.distance(b) for a, b in zip(points, points[1:]))
+                             - self._hazard.bounding_box.extent.x)
+
+    def _ego_gap(self):
+        """Metres from the ego's front bumper to where the side-road car enters its lane."""
+        ego = self.ego_vehicles[0]
+        return self._conflict_s - self._place(CarlaDataProvider.get_location(ego))[0] - ego.bounding_box.extent.x
+
+    def _state(self):
+        ego = self.ego_vehicles[0]
+        here = CarlaDataProvider.get_location(ego)
+        state = {'ego_gap_m': round(self._ego_gap(), 1),
+                 'ego_speed_ms': round(CarlaDataProvider.get_velocity(ego), 1)}
+        for name, car in (('hazard', self._hazard), ('glare_car', self._car)):
+            if car is not None:
+                state[name + '_to_ego_m'] = round(CarlaDataProvider.get_location(car).distance(here), 1)
+        if self._hazard is not None:
+            state['hazard_speed_ms'] = round(CarlaDataProvider.get_velocity(self._hazard), 1)
+        return state
+
+    def _create_behavior(self):
+        ego = self.ego_vehicles[0]
+        root = py_trees.composites.Sequence(name='GlareSideRoadPullOut')
+        if self.route_mode:
+            # Keep the background cars out of the junction, the ego's lane and the oncoming one.
+            root.add_child(HandleJunctionScenario(clear_junction=True, clear_ego_entry=True,
+                                                  remove_entries=[self._side_wp], stop_entries=True))
+            root.add_child(ChangeRoadBehavior(num_front_vehicles=0))
+            root.add_child(ChangeOppositeBehavior(active=False))
+        root.add_child(LogEvent('side_road_ready', self._state))
+
+        main = py_trees.composites.Parallel(policy=py_trees.common.ParallelPolicy.SUCCESS_ON_ONE,
+                                            name='PullOutOfGlare')
+        if self._car is not None:
+            main.add_child(HoldStill(self._car, self._lights))
+        if self._hazard_mode == 'pull_out':
+            main.add_child(PullOut(self._hazard, ego, self._path, self._to_lane, self._ego_gap, self._state,
+                                   self._hazard_lights, self._speed, self._drive_off, self._arrive_before,
+                                   self._hesitate))
+        elif self._hazard is not None:
+            main.add_child(HoldStill(self._hazard, self._hazard_lights))
+        add_street_lights(main, self._entry_wp.transform.location, self._street_lights)
+        # Ends once the ego is well past the junction.
+        past = py_trees.composites.Sequence(name='EgoPast')
+        to_conflict = self._trigger.distance(self._entry_wp.transform.location) + self._conflict_s
+        past.add_child(DriveDistance(ego, to_conflict + 10.0))
+        if self._hazard_mode != 'pull_out':
+            past.add_child(LogEvent('pullout_stayed', self._state))
+        past.add_child(DriveDistance(ego, 40.0))
+        main.add_child(past)
+        root.add_child(main)
+
+        if self.route_mode:
+            root.add_child(ChangeOppositeBehavior(active=True))
+            root.add_child(ChangeRoadBehavior(num_front_vehicles=BA_FRONT_VEHICLES))
+        for car in self.other_actors:
+            root.add_child(ActorDestroy(car))
         return root
 
     def _create_test_criteria(self):
