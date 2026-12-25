@@ -207,19 +207,44 @@ class GlareAgent(NpcAgent):
         visible_clean = they do in the clean one (else darkness hides them, not
         glare), and glare_occluded = visible clean but hidden or no longer
         standing out once glared. Pixels hidden behind something else are not
-        counted: the seg camera does not see them either. Needs glare on (the
-        seg camera only runs then).
+        counted: the seg camera does not see them either. If the scenario marked
+        one walker as its hazard (HAZARD_ROLE, with bystanders about), only that
+        one counts. Needs glare on (the seg camera only runs then).
         """
         cam = self._front_cam()
         seg = cam.seg.get(frame) if cam is not None else None
         if seg is None:
             return
         mask = np.isin(seg, ROAD_USER_LABELS)
+        mask = self._only_hazard_walker(mask, cam, frame)
         if not mask.any():
             return
         cover = self._cover(mask)
         if cover is not None:
             self._append('road_user_glare.jsonl', dict({'step': self.inputs.step, 'frame': frame}, **cover))
+
+    def _only_hazard_walker(self, mask, cam, frame):
+        """`mask` kept to the box of the walker with HAZARD_ROLE; as it is if there is none."""
+        if frame not in cam.pose:
+            return mask
+        marked = False
+        keep = np.zeros_like(mask)
+        cam_matrix, _ = self.inputs._glare.camera_pose(cam, cam.pose[frame])
+        for actor in CarlaDataProvider.get_world().get_actors().filter('walker.*'):
+            try:
+                if actor.attributes.get('role_name') != HAZARD_ROLE:
+                    continue
+                marked = True
+                bb, tf = actor.bounding_box, actor.get_transform()
+                rec = {'matrix': tf.get_matrix(), 'extent': (bb.extent.x + 0.2, bb.extent.y + 0.2, bb.extent.z + 0.1),
+                       'bb_center': (bb.location.x, bb.location.y, bb.location.z)}
+            except RuntimeError:
+                continue                   # destroyed mid-step
+            footprint = project_vehicle_footprint(rec, cam_matrix, cam.K, (cam.width, cam.height))
+            if footprint is not None:
+                x0, y0, x1, y1 = footprint[:4]
+                keep[y0:y1, x0:x1] = True
+        return mask & keep if marked else mask
 
     def _label_hazards(self, frame):
         """Record how much of each hazard vehicle in CAM_FRONT is hidden, and by what.

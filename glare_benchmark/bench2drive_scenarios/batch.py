@@ -2,6 +2,7 @@
 
     python batch.py run ~/glare_runs/urban1 --gpus 1,2 --hours 10
     python batch.py run ~/glare_runs/t13 --family side_road     # T13: a car out of a side road
+    python batch.py run ~/glare_runs/t15 --family centre_line   # T15: waiting on the centre line
     python batch.py report ~/glare_runs/urban1          # any time, also while it runs
 
 `run` takes every draft of custom_scenarios/routes (or --only 94,86 for some
@@ -43,7 +44,9 @@ import time
 import run as runner
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-FAMILIES = ('glare_popout', 'side_road')    # make_routes.py's drafts, make_side_road_routes.py's
+# The drafts of each family: the generator in custom_scenarios that writes them.
+FAMILIES = {'glare_popout': 'make_routes.py', 'side_road': 'make_side_road_routes.py',
+            'centre_line': 'make_centre_line_routes.py'}
 FIRST_PORT, FIRST_TM_PORT = 30000, 50000    # the first GPU's; each next one 1000 higher
 IN_LANE_M = 10.0          # ego to pedestrian, centre to centre, as they enter its lane
 PULL_OUT_M = (1.0, 20.0)  # ego's front to the conflict point, as the side-road car enters its lane
@@ -126,7 +129,8 @@ def grade(run_dir):
     events = read_events(run_dir)
 
     def result(name, why=''):
-        if events.get('street_lights_on', {}).get('lights') == 0 and info.get('light') != 'sun':
+        lamps = events.get('street_lights_on') or events.get('street_lights_dim') or {}
+        if lamps.get('lights') == 0 and info.get('light') != 'sun':
             why = ', '.join(filter(None, [why, 'no street lights here: as dark as unlit']))
         return dict(row, grade=name, why=why)
 
@@ -289,7 +293,7 @@ def cmd_run(args):
               and (not only or any(s['id'].startswith(o) for o in only))]
     if not drafts:
         sys.exit('No %s drafts to run. Write some with custom_scenarios/%s.'
-                 % (args.family, 'make_side_road_routes.py' if args.family == 'side_road' else 'make_routes.py'))
+                 % (args.family, FAMILIES[args.family]))
     os.makedirs(folder, exist_ok=True)
 
     # The folder belongs to one set of drafts: an id means another place after make_routes.py.
@@ -413,7 +417,7 @@ def main():
     sub.required = True
     r = sub.add_parser('run', help='run every draft that is not done yet')
     r.add_argument('folder', help='where this batch is saved')
-    r.add_argument('--family', choices=FAMILIES, default=FAMILIES[0], help='which drafts (default %(default)s)')
+    r.add_argument('--family', choices=sorted(FAMILIES), default='glare_popout', help='which drafts (default %(default)s)')
     r.add_argument('--gpus', default='1', help='comma-separated (default 1)')
     r.add_argument('--only', default='', help='draft ids, or the first digits of a type (94,86; 942 for wet 94s)')
     r.add_argument('--hours', type=float, default=10.0, help='start no run after this long (default 10)')

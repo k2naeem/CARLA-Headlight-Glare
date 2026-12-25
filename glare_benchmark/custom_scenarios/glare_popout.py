@@ -38,6 +38,13 @@ GlarePedestrianPopOut
     ('kerb', 'prop') they cross the oncoming lanes and any median. Either way
     they walk on off the road past the ego's outer lanes.
 
+    source="centre" (topic T15) comes from a dashcam video of a real crash: a
+    pedestrian has crossed half the road and stands on the centre line, waiting,
+    with other people at the roadside beside them. Seen from the ego's lane they
+    are in line with an oncoming car whenever that car is as far beyond them as
+    the ego is before them, so its glare covers them for the whole approach. Then
+    they step out into the ego's lane.
+
 GlareOncomingOvertake
     A slow lit oncoming car with a second vehicle close behind it, hidden in
     its glare. When the ego is within `swing_dist` of the second one, it pulls
@@ -308,6 +315,23 @@ class YieldingCar(OncomingCar):
         return py_trees.common.Status.RUNNING
 
 
+class LinedUpCar(OncomingCar):
+    """An oncoming car that stays in line with a pedestrian standing between the two lanes,
+    as seen from the ego, so its headlights glare around them for the whole approach.
+
+    `error()` is how many metres the car is further than that, and `pace()` the speed that
+    keeps it in line. It never reverses, and is held to `top` m/s."""
+
+    def __init__(self, actor, plan, lights, pace, error, top=12.0, name='LinedUpCar'):
+        super().__init__(actor, plan, 0.0, lights, name)
+        self._pace = pace
+        self._error = error
+        self._top = top
+
+    def _target_speed(self):
+        return min(max(self._pace() + 0.6 * self._error(), 0.0), self._top)
+
+
 class TimedOncomingCar(OncomingCar):
     """An OncomingCar timed to be `target_dist()` metres from the ego at a moment.
 
@@ -371,11 +395,48 @@ class StreetLightsOff(AtomicBehavior):
         return py_trees.common.Status.RUNNING
 
 
+class StreetLightsDim(AtomicBehavior):
+    """Turns the street lights near `location` down to DIM of their brightness, and back up when
+    it ends: a poorly lit street, where the road can still be seen. Never finishes on its own."""
+
+    DIM = 0.25
+
+    def __init__(self, location, radius, name='StreetLightsDim'):
+        super().__init__(name)
+        self._location = location
+        self._radius = radius
+        self._lights = []
+        self._full = []
+
+    def initialise(self):
+        self._manager = CarlaDataProvider.get_world().get_lightmanager()
+        self._lights = [light for light in self._manager.get_all_lights(carla.LightGroup.Street)
+                        if light.location.distance(self._location) < self._radius]
+        self._full = [light.intensity for light in self._lights]
+        for light, full in zip(self._lights, self._full):
+            light.set_intensity(full * self.DIM)
+        log_event('street_lights_dim', lights=len(self._lights), radius_m=self._radius)
+        super().initialise()
+
+    def update(self):
+        return py_trees.common.Status.RUNNING
+
+    def terminate(self, new_status):
+        for light, full in zip(self._lights, self._full):
+            light.set_intensity(full)
+        self._lights = []
+        super().terminate(new_status)
+
+
 def add_street_lights(parallel, here, setting):
-    """With setting "off", keep the street lights around `here` off while `parallel` runs;
+    """With setting "off", keep the street lights around `here` off while `parallel` runs,
+    with "dim", turned down;
     with "on", just log how many there are (with none, the road is as dark as with "off")."""
     if setting == 'off':
         parallel.add_child(StreetLightsOff(here, DARK_RADIUS_M))
+        return
+    if setting == 'dim':
+        parallel.add_child(StreetLightsDim(here, DARK_RADIUS_M))
         return
 
     def count():
@@ -635,8 +696,8 @@ class _GlareScenario(BasicScenario):
             raise ValueError("'beams' must be 'low' or 'high', not %r" % beams)
         self._lights = BEAMS[beams]
         self._street_lights = get_value_parameter(config, 'street_lights', str, 'on')
-        if self._street_lights not in ('on', 'off'):
-            raise ValueError("'street_lights' must be 'on' or 'off', not %r" % self._street_lights)
+        if self._street_lights not in ('on', 'dim', 'off'):
+            raise ValueError("'street_lights' must be 'on', 'dim' or 'off', not %r" % self._street_lights)
         self.timeout = timeout
         super().__init__(name, ego_vehicles, config, world, debug_mode, criteria_enable=criteria_enable)
 
@@ -696,11 +757,14 @@ class GlarePedestrianPopOut(_GlareScenario):
                        'kerb'  the far kerb: the oncoming car stops to let them cross,
                                and they cross both lanes in front of its headlights
                        'prop'  as 'kerb', from behind a roadside object on the far kerb
-        cross_at       where a 'kerb' or 'prop' adversary crosses, m past M (0)
+                       'centre' they stand on the centre line (or median) from the start,
+                               halfway across; the oncoming car stays in line with them
+        cross_at       where a 'kerb', 'prop' or 'centre' adversary crosses, m past M (0)
+        bystanders     people standing at the ego's roadside level with them (0)
         prop           the object for source="prop" (static.prop.busstop; others in
                        PROPS are tried if it can't be placed)
         cross          'yes', or 'no' for a control twin: it shows itself the same way
-                       but walks back to the far side ('car') or stays at the kerb
+                       but walks back to the far side ('car') or stays where it is
         speed          the adversary's speed, m/s (2.5 walker, a brisk jog; 3.5 bicycle)
         arrive_before  seconds before the ego would reach it that it stops in the ego's lane (0.5)
         hold           seconds a walker stands in the ego's lane before walking on (0: it
@@ -736,8 +800,12 @@ class GlarePedestrianPopOut(_GlareScenario):
         self._line_up = min(max(get_value_parameter(config, 'line_up', float, 0.25), 0.0), 0.9)
         if self._kind not in ('walker', 'bicycle', 'none'):
             raise ValueError("'adversary' must be 'walker', 'bicycle' or 'none', not %r" % self._kind)
-        if self._source not in ('car', 'kerb', 'prop'):
-            raise ValueError("'source' must be 'car', 'kerb' or 'prop', not %r" % self._source)
+        if self._source not in ('car', 'kerb', 'prop', 'centre'):
+            raise ValueError("'source' must be 'car', 'kerb', 'prop' or 'centre', not %r" % self._source)
+        if self._source == 'centre' and self._kind == 'bicycle':
+            raise ValueError("source='centre' is for a walker")
+        self._bystander_count = get_value_parameter(config, 'bystanders', int, 0)
+        self._bystanders = []
         if self._cross not in ('yes', 'no'):
             raise ValueError("'cross' must be 'yes' or 'no', not %r" % self._cross)
         if self._source != 'car' and self._second_gap > 0:
@@ -777,7 +845,58 @@ class GlarePedestrianPopOut(_GlareScenario):
             return self._lateral()
         if self._source == 'prop':
             return self._prop_left
+        if self._source == 'centre':                  # clear of the passing car's side
+            return self._to_line - max(self._median / 2.0, 0.2)
         return self._far_edge() + 1.0
+
+    def _car_error(self):
+        """How many metres the car's lamps are beyond the point where, seen from the ego's
+        camera, the standing pedestrian is in line with the middle of the car."""
+        ego = self.ego_vehicles[0]
+        gap = self._cross_at - self._s(CarlaDataProvider.get_location(ego))     # camera is near the ego's centre
+        lamps = (self._s(CarlaDataProvider.get_location(self._car)) - self._car.bounding_box.extent.x
+                 - self._cross_at)
+        return lamps - gap * self._line_ratio()
+
+    def _line_ratio(self):
+        """Metres the car is beyond the pedestrian for each metre the ego is before them."""
+        car = self._to_line + self._oncoming_wp.lane_width / 2.0
+        return car / self._start_left() - 1.0
+
+    def _bystander_at(self, i):
+        """The i-th bystander: at the ego's roadside, level with the crossing, facing the road."""
+        s = self._cross_at + (0.0, 1.1, -1.4, 2.6, 4.0, -3.2)[i % 6]
+        lane = along(self._meet_wp, s)
+        side, aside = lane, 0.0
+        for _ in range(6):                                    # out to the sidewalk, if there is one
+            aside += side.lane_width / 2.0
+            side = side.get_right_lane()
+            if side is None:
+                break
+            aside += side.lane_width / 2.0
+            if side.lane_type == carla.LaneType.Sidewalk:
+                aside -= max(side.lane_width / 2.0 - 0.8, 0.0)     # near its kerb
+                break
+        if side is None or side.lane_type != carla.LaneType.Sidewalk:
+            aside = lane.lane_width / 2.0 + self._outer_width + 1.0
+        aside += (0.0, 0.5, 0.2, 0.7, 0.1, 0.4)[i % 6]
+        t = lane.transform
+        right = t.get_right_vector()
+        return carla.Transform(
+            carla.Location(x=t.location.x + right.x * aside, y=t.location.y + right.y * aside,
+                           z=t.location.z + 1.2),
+            carla.Rotation(yaw=t.rotation.yaw - 90.0 + (0, 25, -20, 10, 35, -30)[i % 6]))
+
+    def _hidden_walker(self, model, below, role=ROLE):
+        """A walker kept `below` metres under the ego until it is placed (large maps drop
+        walkers spawned far from the ego)."""
+        hidden = self.ego_vehicles[0].get_transform()
+        hidden.location.z -= below
+        walker = CarlaDataProvider.request_new_actor(model, hidden, rolename=role)
+        if walker is not None:
+            walker.set_simulate_physics(False)
+            self.other_actors.append(walker)
+        return walker
 
     def _place(self, car_location):
         """Where the adversary appears, facing the way it will walk: just behind
@@ -865,7 +984,7 @@ class GlarePedestrianPopOut(_GlareScenario):
     def _initialize_actors(self, config):
         if self._source == 'prop' and self._kind != 'none':
             self._spawn_prop()
-        ahead = self._car_ahead if self._source == 'car' else self._yield_ahead()
+        ahead = self._car_ahead if self._source in ('car', 'centre') else self._yield_ahead()
         self._car, self._car_s = self._spawn_car(ahead, CAR_MODEL)
         self._second = None
         if self._second_gap > 0:
@@ -873,6 +992,14 @@ class GlarePedestrianPopOut(_GlareScenario):
             self._second, self._second_s = self._spawn_car(behind, CAR_MODEL)
             self.other_actors.append(self._second)
         self.other_actors.append(self._car)
+        library = CarlaDataProvider.get_world().get_blueprint_library().filter('walker.pedestrian.*')
+        people = sorted(bp.id for bp in library)
+        loc = self._meet_wp.transform.location
+        for i in range(self._bystander_count):
+            pick = people[(int(abs(loc.x) + abs(loc.y)) + 7 * i + 3) % len(people)]
+            walker = self._hidden_walker(pick, 60.0 + 3.0 * i)
+            if walker is not None:                            # one fewer is no reason to stop
+                self._bystanders.append((i, walker))
         if self._kind == 'none':
             return
         # Spawn the adversary once at a spot like the one it will appear at, to
@@ -890,7 +1017,9 @@ class GlarePedestrianPopOut(_GlareScenario):
             adversary.destroy()
             hidden = self.ego_vehicles[0].get_transform()
             hidden.location.z -= 50
-            adversary = CarlaDataProvider.request_new_actor(type_id, hidden, rolename=ROLE)
+            # With other people about, the glare agent must know which one to label.
+            role = HAZARD_ROLE if self._bystander_count else ROLE
+            adversary = CarlaDataProvider.request_new_actor(type_id, hidden, rolename=role)
             if adversary is None:
                 raise ValueError("couldn't spawn the walker substitute")
         else:
@@ -946,12 +1075,21 @@ class GlarePedestrianPopOut(_GlareScenario):
 
         main = py_trees.composites.Parallel(policy=py_trees.common.ParallelPolicy.SUCCESS_ON_ONE,
                                             name='PopOutOfGlare')
-        if self._source != 'car':
+        if self._source == 'centre':
+            main.add_child(LinedUpCar(self._car, self._car_plan(self._car_s), self._lights,
+                                      lambda: CarlaDataProvider.get_velocity(ego) * self._line_ratio(),
+                                      self._car_error))
+        elif self._source != 'car':
             main.add_child(YieldingCar(self._car, self._car_plan(self._car_s), self._car_speed, self._lights,
                                        self._s, self._stop_s()))
         else:
             main.add_child(OncomingCar(self._car, self._car_plan(self._car_s), self._car_speed, self._lights))
         self._add_street_lights(main)
+        for i, walker in self._bystanders:
+            stand = py_trees.composites.Sequence(name='Bystander')
+            stand.add_child(PlaceBehindCar(walker, self._car, lambda _, at=self._bystander_at(i): at))
+            stand.add_child(Idle())
+            main.add_child(stand)
 
         if self._kind == 'none':
             # A control: the glare car (and a second, if any) passes and nothing steps out.
@@ -967,7 +1105,7 @@ class GlarePedestrianPopOut(_GlareScenario):
             return self._finish(root)
 
         # Hidden until the car is close (source car), or until the ego is 80 m
-        # away (kerb, prop: far and dark enough not to be seen appearing);
+        # away (kerb, prop, centre: far and dark enough not to be seen appearing);
         # walkers are kept under the ego meanwhile.
         if self._source != 'car':
             release = InTriggerDistanceToLocation(ego, self._place(None).location, 80.0)
@@ -982,13 +1120,15 @@ class GlarePedestrianPopOut(_GlareScenario):
 
         off_road = self._meet_wp.lane_width / 2.0 + self._outer_width + 2.0   # past the ego's outer lanes
         ready = None
-        if self._source != 'car':
+        if self._source in ('kerb', 'prop'):
             # Set off only once the yielding car stands, so it's never in their way.
             def ready():
                 return CarlaDataProvider.get_velocity(self._car) < 0.3
         # A runner sets off later than a 2.5 m/s walker, so may wait that much longer.
         max_wait = 8.0
-        if self._source != 'car' and self._speed > 2.5:
+        if self._source == 'centre':     # standing there from the start; steps out anyway for an ego that waits for them
+            max_wait = 25.0
+        if self._source in ('kerb', 'prop') and self._speed > 2.5:
             max_wait += self._walk_dist() * (1 / 2.5 - 1 / self._speed)
         step = StepIntoPath(self._adversary, ego, self._s, self._walk_dist(), self._speed, self._arrive_before,
                             max_wait=max_wait, ready=ready)
@@ -1001,7 +1141,10 @@ class GlarePedestrianPopOut(_GlareScenario):
         popout.add_child(release)
         popout.add_child(PlaceBehindCar(self._adversary, self._car, self._place))
         popout.add_child(LogEvent('popout_start', self._state))
-        popout.add_child(step)
+        if self._source == 'centre' and self._cross == 'no':
+            popout.add_child(DriveDistance(ego, self._distance + 10.0))      # stands there as the ego passes
+        else:
+            popout.add_child(step)
         if self._cross == 'no':          # a control twin: shows itself, never enters the ego's lane
             popout.add_child(LogEvent('popout_stayed', self._state))
         else:
@@ -1023,7 +1166,7 @@ class GlarePedestrianPopOut(_GlareScenario):
         if self.route_mode:
             root.add_child(ChangeOppositeBehavior(active=True))
             root.add_child(ChangeRoadBehavior(num_front_vehicles=BA_FRONT_VEHICLES))
-        for actor in (self._adversary, self._prop, self._car, self._second):
+        for actor in [self._adversary, self._prop, self._car, self._second] + [w for _, w in self._bystanders]:
             if actor is not None:
                 root.add_child(ActorDestroy(actor))
         return root
