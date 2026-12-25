@@ -86,9 +86,8 @@ def pull_out_hidden(run_dir, events):
     return sum(e['glare_occluded'] for e in steps), len(steps)
 
 
-def sun_seen(run_dir, events):
-    """Mean share of the sun not hidden by buildings or trees in CAM_FRONT while the car pulls out."""
-    first, last = events['pullout_start']['frame'], events['pullout_in_lane']['frame']
+def sun_seen(run_dir, first, last):
+    """Mean share of the sun not hidden by buildings or trees in CAM_FRONT between two frames."""
     with open(os.path.join(run_dir, 'glare_log.jsonl'), encoding='utf-8') as fh:
         seen = [e['sun']['visible'] for e in map(json.loads, filter(str.strip, fh))
                 if e['camera'] == 'CAM_FRONT' and 'sun' in e and first <= e['frame'] <= last]
@@ -113,7 +112,8 @@ def grade_pull_out(events, control, run_dir):
     if gap > PULL_OUT_M[1]:
         return 'BAD', 'the ego was not close as the car entered the lane', gap, share
     if hidden < HIDDEN_STEPS or hidden < HIDDEN_SHARE * seen:
-        return 'CHECK', 'the glare hides little (%.0f%% of the sun in view)' % (100 * sun_seen(run_dir, events)), gap, share
+        return 'CHECK', 'the glare hides little (%.0f%% of the sun in view)' % (
+            100 * sun_seen(run_dir, events['pullout_start']['frame'], events['pullout_in_lane']['frame'])), gap, share
     return 'GOOD', '', gap, share
 
 
@@ -160,7 +160,11 @@ def grade(run_dir):
         return result('BAD', 'the ego was not close as they entered the lane')
     hidden, seen = checks['road_user_hidden'], checks['road_user_steps']
     if hidden < HIDDEN_STEPS or hidden < HIDDEN_SHARE * seen:
-        return result('CHECK', 'the glare hides little')
+        why = 'the glare hides little'
+        if info.get('light') == 'sun':
+            why += ' (%.0f%% of the sun in view)' % (
+                100 * sun_seen(run_dir, events['popout_start']['frame'], events['popout_in_lane']['frame']))
+        return result('CHECK', why)
     return result('GOOD')
 
 

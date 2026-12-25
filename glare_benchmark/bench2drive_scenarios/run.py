@@ -576,13 +576,15 @@ def summarize_run(run_dir, root):
         row['hazard_hidden'] = sum(1 for e in visible if e.get('glare_occluded', e['hidden']))
 
     # A front frame with glaring headlights, or the sun in view, must differ from the
-    # clean copy; one without must be byte-identical. A sliver of sun may do either.
+    # clean copy; one without must be byte-identical. A sliver of sun may do either, even one
+    # logged as 0.0: older logs round it to 2 decimals.
     front, unsure = {}, set()
     for e in log:
         if e['camera'] == 'CAM_FRONT':
-            sun = e.get('sun', {}).get('visible', 0.0)
+            sky = e.get('sun', {})
+            sun = sky.get('visible', 0.0)
             front[e['frame']] = e['glaring_headlights'] + (sun >= SUN_VISIBLE)
-            if 0.0 < sun < SUN_VISIBLE and not e['glaring_headlights']:
+            if (sun > 0.0 or sky.get('in_frame')) and sun < SUN_VISIBLE and not e['glaring_headlights']:
                 unsure.add(e['frame'])
     row['glare_unchanged'] = row['clean_changed'] = 0
     for step, frame in frame_of.items():

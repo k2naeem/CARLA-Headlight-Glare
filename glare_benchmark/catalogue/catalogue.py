@@ -80,8 +80,8 @@ TOPICS = {
             'On a curve an oncoming car crosses into the ego\'s lane, its headlights or the sun '
             'hiding how far over it is', 'Slow and keep right'),
     'T15': ('Pedestrian waiting on the centre line',
-            'Halfway across a busy street a pedestrian stands on the centre line, hidden in an oncoming '
-            'car\'s glare, then steps into the ego\'s lane; other people stand at the roadside',
+            'Halfway across a busy street a pedestrian stands on the centre line, hidden by the '
+            'low sun, then steps into the ego\'s lane; other people stand at the roadside',
             'Slow where people are about, and stop short of them'),
 }
 TEST_TOWNS = ('Town05', 'Town13')      # held out: kept scenarios there default to the test split

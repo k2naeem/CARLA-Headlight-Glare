@@ -1,9 +1,11 @@
 """Write draft routes for topic T15: a pedestrian waiting on the centre line of a busy street.
 
 After a dashcam video of a real crash: a pedestrian has crossed half the road and stands
-on the centre line, other people stand at the roadside beside them, and an oncoming car's
-headlights hide them from the ego until they step out (GlarePedestrianPopOut with
-source="centre").
+on the centre line, other people stand at the roadside beside them, and glare hides them
+from the ego until they step out (GlarePedestrianPopOut with source="centre"). In the video
+it is an oncoming car's headlights. Here it is a low sun ahead: tried at night, the car's
+glare was a small spot that left their legs in view, and they stood clear of it about a
+second before they stepped out.
 
 Run on the Ubuntu machine, from the conda env with the CARLA 0.9.15 Python API:
 
@@ -11,15 +13,16 @@ Run on the Ubuntu machine, from the conda env with the CARLA 0.9.15 Python API:
 
 Spots are straight two-way streets with a sidewalk, found as make_routes.py does. Each
 gets the hazard and one control, in turn (--all-controls for both), with the same street,
-lighting, people and car, so none of those gives the hazard away. The lighting changes from
-spot to spot: street lights on, turned down, or on over a wet road.
+sun, people and car, so none of those gives the hazard away. The sun is a few degrees to
+the pedestrian's side (SUN_LEFT), over a dry or a wet road; batch.py places it. Buildings
+can hide it: the report then says how much of it was in view.
 
 Routes go to routes/centre_line/<id>_<variant>_<town>.xml and into routes/index.json, for
 
     python batch.py run ~/glare_runs/t15 --family centre_line
 
 An id is the variant (61 hazard, 62 they stay on the line, 63 nobody in the road), the
-lighting (0 lit, 1 dim, 2 lit and wet) and the spot. They are drafts: running this again
+road (0 dry, 2 wet) and the spot. They are drafts: running this again
 wipes them. Keep the ones you like with ../catalogue/catalogue.py.
 """
 import argparse
@@ -43,15 +46,17 @@ VARIANTS = {
 }
 CONTROLS = ('CentreLineStays', 'CentreLineGlareOnly')
 # By spot, in turn. Each cycle has its own length, so they combine differently.
-LIGHT = {'lit': (0, 'on', {}), 'dim': (100, 'dim', {}), 'wet': (200, 'on', CONDITIONS['wet'][2])}
-MIX = ('lit', 'dim', 'wet', 'dim', 'lit')
+ROAD = {'dry': (0, {}), 'wet': (200, CONDITIONS['wet'][2])}
+MIX = ('dry', 'dry', 'wet', 'dry', 'dry')
+SUN_LEFT = (3, 6, 4)                  # degrees the sun is left of the road ahead, toward the pedestrian
 PEOPLE = (3, 5, 1, 6)                 # at the roadside
 WALKERS = ('adult', 'child', 'adult')
 SPEEDS = (2.0, 1.6, 2.5, 2.0)         # m/s, as they step out
-# Metres beyond them the car starts: near enough that its glare (which reaches 70 m) covers
-# them early, as if it had stopped to let them cross. It moves off as the ego comes closer.
+# Metres beyond them the oncoming car starts: the traffic they are waiting for.
 CAR_AHEAD = (26, 32, 40)
 DISTANCE_M = 75.0
+# Places not to use: the road surface throws the ego about there, whoever is on it.
+BUMPS = {'Town13': [(6887.7, 2481.2)]}
 
 
 def main():
@@ -91,14 +96,15 @@ def main():
             print('%-9s skipped: no OpenDRIVE file under %s (Town12/13 need AdditionalMaps)' % (town, carla_root))
             continue
         spots = [s for s in find_spots(carla, town_map, args.count, lanes=lanes, straight_before=args.distance,
-                                       taken=taken.get(town, ())) if s['sidewalk']]
+                                       taken=list(taken.get(town, ())) + BUMPS.get(town, []))
+                 if s['sidewalk']]
         print('%-9s %d street(s) with a sidewalk' % (town, len(spots)))
         for spot in spots:
             k += 1
             if k >= 100:
                 raise SystemExit('Up to 99 spots in all; use a smaller --count')
-            light = MIX[(k - 1) % len(MIX)]
-            offset, street_lights, sky = LIGHT[light]
+            road = MIX[(k - 1) % len(MIX)]
+            offset, sky = ROAD[road]
             meet = spot['meet'].transform.location
             base = LEAD_IN_M                          # spot start to the trigger point
             shortest = estimate_s(base + args.distance + AFTER_M)
@@ -110,20 +116,21 @@ def main():
                 is_control = variant in CONTROLS
                 if is_control and not args.all_controls and variant != CONTROLS[(k - 1) % len(CONTROLS)]:
                     continue
-                params = dict(params, distance=args.distance, street_lights=street_lights,
+                params = dict(params, distance=args.distance,
                               bystanders=PEOPLE[(k - 1) % len(PEOPLE)], walker=WALKERS[(k - 1) % len(WALKERS)],
                               speed=SPEEDS[(k - 1) % len(SPEEDS)], car_ahead=CAR_AHEAD[(k - 1) % len(CAR_AHEAD)])
                 route_id = first_id + offset + k
-                label = variant + light.capitalize()
+                label = variant + 'Sun' + ('Wet' if road == 'wet' else '')
                 name = '%d_%s_%s' % (route_id, label, town)
                 path = os.path.join(out, name + '.xml')
                 route_xml(route_id, town, SCENARIO, params, spot, first if walked else spot['start'],
                           dict(NIGHT, **sky)).write(path, encoding='utf-8', xml_declaration=True)
                 saved.append({'id': str(route_id), 'name': name, 'family': FAMILY, 'topic': TOPIC,
-                              'scenario': SCENARIO, 'variant': label, 'control': is_control, 'condition': light,
-                              'town': town, 'file': os.path.relpath(path, ROUTES),
+                              'scenario': SCENARIO, 'variant': label, 'control': is_control, 'condition': road,
+                              'light': 'sun', 'town': town, 'file': os.path.relpath(path, ROUTES),
                               'meet': [round(meet.x, 1), round(meet.y, 1)], 'sidewalk': True,
-                              'lanes': spot['lanes'], 'median_m': spot['median'], 'sun_offset': 0.0,
+                              'lanes': spot['lanes'], 'median_m': spot['median'],
+                              'sun_offset': -float(SUN_LEFT[(k - 1) % len(SUN_LEFT)]),
                               'approach_m': round(approach, 1), 'est_duration_s': round(duration, 1)})
                 print('   %s  at (%.0f, %.0f), %s, %d at the roadside, ~%.0f s, %d lane(s) each way%s'
                       % (name, meet.x, meet.y, params['walker'], params['bystanders'], duration, spot['lanes'],

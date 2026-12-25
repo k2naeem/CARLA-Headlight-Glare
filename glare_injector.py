@@ -267,7 +267,7 @@ class GlareInjector:
             visible = 0.0                     # behind the camera
         out = sun_glare(bgr, sun, visible, self.sun, cam.K, cam.focal_px, self.size, labels=seg)
         fields = {'angle_deg': round(sun['angle_deg'], 1), 'in_frame': sun['in_frame'],
-                  'visible': round(visible, 2)}
+                  'visible': round(visible, 4)}
         if sun['in_frame']:
             fields.update(px=round(sun['px']), py=round(sun['py']))
         return out, fields

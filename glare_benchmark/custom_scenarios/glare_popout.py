@@ -993,7 +993,9 @@ class GlarePedestrianPopOut(_GlareScenario):
             self.other_actors.append(self._second)
         self.other_actors.append(self._car)
         library = CarlaDataProvider.get_world().get_blueprint_library().filter('walker.pedestrian.*')
-        people = sorted(bp.id for bp in library)
+        # Nobody at the roadside is the pedestrian's double.
+        double = self._walker_model() if self._kind == 'walker' else None
+        people = sorted(bp.id for bp in library if bp.id != double)
         loc = self._meet_wp.transform.location
         for i in range(self._bystander_count):
             pick = people[(int(abs(loc.x) + abs(loc.y)) + 7 * i + 3) % len(people)]

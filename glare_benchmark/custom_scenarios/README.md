@@ -355,26 +355,22 @@ then says how much of it was in view.
 
 ## Pedestrian waiting on the centre line (catalogue topic T15)
 
-From a dashcam video of a real crash. On a lit street a pedestrian has crossed
-half the road and stands on the centre line, with other people at the roadside
-beside them. An oncoming car's headlights hide them, and they become visible less
-than a second before they are hit.
+From a dashcam video of a real crash. A pedestrian has crossed half the road and
+stands on the centre line, with other people at the roadside beside them. Glare
+hides them until less than a second before they are hit.
 
-Seen from the ego's lane, someone on the centre line is in line with an oncoming
-car whenever that car is about as far beyond them as the ego is before them. The
-scenario's car starts 26–40 m beyond them, as if it had stopped to let them cross,
-then keeps in line with them, so its glare covers them from about 30–45 m away.
-As the ego gets close they step into its lane. The street stays lit, so without
-the glare they can be seen from the start.
+In the video the glare is an oncoming car's headlights at night; here it is a low
+sun ahead. The first runs used headlights: the glare was a small spot that left
+the pedestrian's legs in view, and they stood clear of it about a second before
+they stepped out. The oncoming car is still there, as the traffic they wait for.
 
 | Variant | Ids | What happens |
 |---|---|---|
 | `CentreLine` | 61xxx | They step into the ego's lane: the hazard |
 | `CentreLineStays` | 62xxx | Control: they stay on the centre line as the ego passes |
-| `CentreLineGlareOnly` | 63xxx | Control: the car and the people at the roadside, nobody in the road |
+| `CentreLineGlareOnly` | 63xxx | Control: the same sun, car and people at the roadside, nobody in the road |
 
-The third digit is the lighting: 0 street lights on, 1 turned down to a quarter,
-2 on over a wet road. One to six people stand at the roadside, in the controls
+The third digit is the road (0 dry, 2 wet). One to six people stand at the roadside, in the controls
 too: they are a cue to drive with care, not a sign of the hazard.
 
 ```bash
