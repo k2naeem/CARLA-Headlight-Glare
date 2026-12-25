@@ -200,6 +200,8 @@ def tags_for(draft, params):
         tags.append('low-sun')
     elif params.get('street_lights') == 'off':
         tags.append('unlit')
+    elif params.get('street_lights') == 'dim':
+        tags.append('dim-lights')
     elif params.get('street_lights') == 'on':
         tags.append('lit')
     for key in ('beams', 'side', 'adversary', 'follower', 'source', 'walker'):
@@ -218,7 +220,8 @@ def tags_for(draft, params):
         tags.append('sidewalk' if draft['sidewalk'] else 'no-sidewalk')
     if draft.get('signalised') is not None:
         tags.append('signalised' if draft['signalised'] else 'unsignalised')
-    return tags
+    # A copy of a saved scenario (make_dim_routes.py) keeps the tags added to it by hand.
+    return tags + [t for t in draft.get('extra_tags', ()) if t not in tags]
 
 
 # --- commands ----------------------------------------------------------------

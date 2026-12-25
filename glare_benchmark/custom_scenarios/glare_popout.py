@@ -397,9 +397,11 @@ class StreetLightsOff(AtomicBehavior):
 
 class StreetLightsDim(AtomicBehavior):
     """Turns the street lights near `location` down to DIM of their brightness, and back up when
-    it ends: a poorly lit street, where the road can still be seen. Never finishes on its own."""
+    it ends: a poorly lit street, where the road can still be seen. They fade over FADE_STEPS,
+    as a sudden change would announce the scenario. Never finishes on its own."""
 
     DIM = 0.25
+    FADE_STEPS = 30       # 3 s
 
     def __init__(self, location, radius, name='StreetLightsDim'):
         super().__init__(name)
@@ -413,12 +415,16 @@ class StreetLightsDim(AtomicBehavior):
         self._lights = [light for light in self._manager.get_all_lights(carla.LightGroup.Street)
                         if light.location.distance(self._location) < self._radius]
         self._full = [light.intensity for light in self._lights]
-        for light, full in zip(self._lights, self._full):
-            light.set_intensity(full * self.DIM)
+        self._steps = 0
         log_event('street_lights_dim', lights=len(self._lights), radius_m=self._radius)
         super().initialise()
 
     def update(self):
+        if self._steps < self.FADE_STEPS:
+            self._steps += 1
+            share = 1.0 - (1.0 - self.DIM) * self._steps / self.FADE_STEPS
+            for light, full in zip(self._lights, self._full):
+                light.set_intensity(full * share)
         return py_trees.common.Status.RUNNING
 
     def terminate(self, new_status):

@@ -46,7 +46,7 @@ import run as runner
 HERE = os.path.dirname(os.path.abspath(__file__))
 # The drafts of each family: the generator in custom_scenarios that writes them.
 FAMILIES = {'glare_popout': 'make_routes.py', 'side_road': 'make_side_road_routes.py',
-            'centre_line': 'make_centre_line_routes.py'}
+            'centre_line': 'make_centre_line_routes.py', 'dim': 'make_dim_routes.py'}
 FIRST_PORT, FIRST_TM_PORT = 30000, 50000    # the first GPU's; each next one 1000 higher
 IN_LANE_M = 10.0          # ego to pedestrian, centre to centre, as they enter its lane
 PULL_OUT_M = (1.0, 20.0)  # ego's front to the conflict point, as the side-road car enters its lane

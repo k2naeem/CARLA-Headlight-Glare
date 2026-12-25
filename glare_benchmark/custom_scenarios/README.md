@@ -383,6 +383,22 @@ python batch.py run ~/glare_runs/t15 --family centre_line --gpus 1,2
 
 Only the pedestrian in the road counts in the report's hidden steps.
 
+## Dimmed street lights
+
+`street_lights` can be `on`, `off` or `dim` (a quarter of their brightness,
+faded down over 3 s). With them off the road is nearly black. To see saved T03
+scenarios dimmed, at the same places:
+
+```bash
+python make_dim_routes.py
+```
+
+```bash
+python batch.py run ~/glare_runs/t03_dim --family dim --gpus 1,2
+```
+
+A road with no street lights stays dark; the report says so.
+
 ## Route length
 
 Only the approach before the hazard varies; the hazard starts by distance, so
