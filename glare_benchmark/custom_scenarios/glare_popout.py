@@ -58,11 +58,12 @@ GlareTurnCrosswalk
 
 GlareSideRoadPullOut
     Topic T13 of the catalogue: the ego drives straight on through a junction it
-    has priority at. An oncoming car has stopped just past the side road on the
-    left, as if waiting to turn into a driveway, its headlights facing the ego. A
-    second car pulls out of that side road behind it and turns left into the
-    ego's lane, coming out from behind the first car and its glare. Its driver then
-    notices the ego and stops across the lane for a moment before driving on.
+    has priority at, toward a low sun (run.py --sun). A car pulls out of a side road
+    on the left and turns left into the ego's lane, in plain view but for the sun's
+    glare. Its driver then notices the ego and stops across the lane for a moment
+    before driving on. Headlights can't hide it: seen from the side a car is wider
+    than their glare, and it blocks the lamps behind it. (glare_car="on" adds a
+    stopped oncoming car by the side road, but its body hides more than its lamps.)
     custom_scenarios/make_side_road_routes.py finds the junctions.
 
 The oncoming cars drive a fixed plan with their own headlights on (low or
@@ -1337,7 +1338,7 @@ class PullOut(AtomicBehavior):
     finishes on its own.
     """
 
-    ACCEL = 2.5       # assumed pulling away, m/s^2, to work out when to set off
+    ACCEL = 2.5       # pulling away, m/s^2: set directly, since car models differ by up to a second
     REACH_M = 1.0     # how far into the ego's lane its front is when a hesitating driver brakes
 
     def __init__(self, actor, ego, path, to_lane, gap, state_fn, lights, speed, drive_off, arrive_before,
@@ -1355,6 +1356,7 @@ class PullOut(AtomicBehavior):
         self._hesitate = hesitate
         self._max_wait = max_wait
         self._go_on_at = None                # when a hesitating driver drives on
+        self._pace = 0.0                     # its speed now, m/s
         self._planner = None
         self._stood_since = None
         self._last = None
@@ -1400,18 +1402,24 @@ class PullOut(AtomicBehavior):
             self._go_on_at = now + self._hesitate
             log_event('pullout_hesitates', **self._state_fn())
         if self._go_on_at is not None and now < self._go_on_at:
+            self._pace = 0.0
             self._actor.apply_control(carla.VehicleControl(throttle=0.0, brake=0.8))
             return py_trees.common.Status.RUNNING
         if not self._turned and self._driven >= self._to_lane + 2.0 * self._actor.bounding_box.extent.x + 2.0:
             self._turned = True
             log_event('pullout_turned', **self._state_fn())
-        self._planner.set_speed((self._drive_off if self._turned else self._speed) * 3.6)
-        self._actor.apply_control(self._planner.run_step())
+        target = self._drive_off if self._turned else self._speed
+        dt = CarlaDataProvider.get_world().get_settings().fixed_delta_seconds or 0.1
+        self._pace = min(self._pace + self.ACCEL * dt, target)
+        self._planner.set_speed(target * 3.6)
+        self._actor.apply_control(self._planner.run_step())           # steers, and turns the wheels
+        self._actor.set_target_velocity(
+            CarlaDataProvider.get_transform(self._actor).get_forward_vector() * self._pace)
         return py_trees.common.Status.RUNNING
 
 
 class GlareSideRoadPullOut(BasicScenario):
-    """A car pulls out of a side road into the ego's path, out of a stopped oncoming car's headlights.
+    """A car pulls out of a side road into the ego's path, hidden by the low sun.
 
     Parameters (route file; the three points are required, the rest optional):
         entry_point   where the ego's lane enters the junction
@@ -1424,9 +1432,9 @@ class GlareSideRoadPullOut(BasicScenario):
         hazard_lights its headlights, 'on' or 'off' (on)
         speed         its speed while it turns, m/s (4)
         drive_off     its speed once in the ego's lane, m/s (6)
-        arrive_before seconds before the ego would get there that its front enters the ego's lane (1.2)
+        arrive_before seconds before the ego would get there that its front enters the ego's lane (1.5)
         hesitate      seconds it stands across the ego's lane, its driver having braked; 0: it doesn't (1.5)
-        glare_car     'on': a lit car stands in the oncoming lane just past the side road; 'off' (on)
+        glare_car     'on': a lit car stands in the oncoming lane just past the side road; 'off' (off)
         edge_gap      the side-road car waits with its front this far short of the oncoming lanes, m (1)
         car_gap       the room between that car's rear and the side-road car's path, m (1.5)
         street_lights 'on' (the leaderboard's default) or 'off' around the junction (on)
@@ -1453,9 +1461,9 @@ class GlareSideRoadPullOut(BasicScenario):
         hazard_lights = get_value_parameter(config, 'hazard_lights', str, 'on')
         self._speed = get_value_parameter(config, 'speed', float, 4.0)
         self._drive_off = get_value_parameter(config, 'drive_off', float, 6.0)
-        self._arrive_before = get_value_parameter(config, 'arrive_before', float, 1.2)
+        self._arrive_before = get_value_parameter(config, 'arrive_before', float, 1.5)
         self._hesitate = get_value_parameter(config, 'hesitate', float, 1.5)
-        self._glare_car = get_value_parameter(config, 'glare_car', str, 'on')
+        self._glare_car = get_value_parameter(config, 'glare_car', str, 'off')
         self._car_gap = get_value_parameter(config, 'car_gap', float, 1.5)
         self._edge_gap = get_value_parameter(config, 'edge_gap', float, 1.0)
         self._street_lights = get_value_parameter(config, 'street_lights', str, 'on')

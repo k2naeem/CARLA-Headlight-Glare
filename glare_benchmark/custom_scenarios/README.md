@@ -319,40 +319,39 @@ pedestrian and the waiting car end up before keeping any.
 ## Car pulls out of a side road (catalogue topic T13)
 
 `GlareSideRoadPullOut`: the ego drives straight on through a junction where it
-has priority. An oncoming car has stopped just past the side road on the left,
-signalling left as if waiting to turn into a driveway, so its headlights face
-the ego. A second car waits at the edge of that side road, behind the first
-one's glare. It pulls out to turn left into the ego's lane, its driver notices
-the ego and stops across the lane for 1.5 s, then drives on.
+has priority, toward a low sun. A car waits at the edge of a side road on the
+left. It pulls out to turn left into the ego's lane, its driver notices the ego
+and stops across the lane for 1.5 s, then drives on. Without the glare it is in
+plain view all along.
+
+It uses the sun, not headlights: the first runs, at night beside a stopped
+oncoming car, showed that car's body hiding the hazard rather than its lamps.
+Seen from the side a car is wider than headlight glare, and it blocks the lamps
+behind it. The sun stands above its roof.
 
 | Variant | Ids | What happens |
 |---|---|---|
 | `SideRoad` | 71xxx | The car pulls out: the hazard |
 | `SideRoadStays` | 72xxx | Control: it waits and never pulls out |
-| `SideRoadNobody` | 73xxx | Control: the stopped car's glare, nobody on the side road |
+| `SideRoadNobody` | 73xxx | Control: the same sun, nobody on the side road |
 
-The third digit is the condition (0 dark, 1 lit, 2 wet, 3 high beams) and the
-last two are the spot. A spot's hazard and control share one condition, car
-and speed, so none of those gives the hazard away.
+The third digit is the road (0 dry, 2 wet), the last two the spot. A spot's
+hazard and control share one sun position, car and speed.
 
 ```bash
-python make_side_road_routes.py --towns Town12,Town13 --count 1 --explain
+python make_side_road_routes.py --towns Town12,Town13 --count 2 --explain
 ```
 
-`--explain` prints why junctions were turned down. If too few are left, try
-`--distance 50`. Then, from `../bench2drive_scenarios`:
+`--explain` prints why junctions were turned down. Then, from
+`../bench2drive_scenarios` (it places the sun by itself):
 
 ```bash
-python batch.py run ~/glare_runs/t13_smoke --family side_road --gpus 1,2
+python batch.py run ~/glare_runs/t13_sun --family side_road --gpus 1,2
 ```
 
 The hidden count in the report runs from when the car sets off until its front
-enters the ego's lane. `GOOD` means the timing worked and glare hid the car for
-at least a third of those steps.
-
-This scenario has only been tested on a made-up junction without CARLA. Watch
-the first runs for where both cars stand, whether the car clears the stopped
-one as it turns, and whether other traffic gets in the way.
+enters the ego's lane. Buildings or trees can hide the sun at a spot; the report
+then says how much of it was in view.
 
 ## Route length
 

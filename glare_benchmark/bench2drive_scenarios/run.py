@@ -68,6 +68,7 @@ SCENARIOS = os.path.join(HERE, 'scenarios')
 INDEX = os.path.join(SCENARIOS, 'index.json')
 CUSTOM = os.path.join(os.path.dirname(HERE), 'custom_scenarios')
 CUSTOM_ROUTES = os.path.join(CUSTOM, 'routes')       # written by custom_scenarios/make_routes.py
+SUN_VISIBLE = 0.05                                    # share of the sun unhidden that must show as glare
 CUSTOM_MODULES = ('glare_popout.py',)                # our scenario classes
 CATALOGUE = os.path.join(os.path.dirname(HERE), 'catalogue')   # saved scenarios (catalogue.py)
 
@@ -574,9 +575,15 @@ def summarize_run(run_dir, root):
         row['hazard_steps'] = len(visible)
         row['hazard_hidden'] = sum(1 for e in visible if e.get('glare_occluded', e['hidden']))
 
-    # A front frame with glaring headlights must differ from the clean copy;
-    # one without must be byte-identical.
-    front = {e['frame']: e['glaring_headlights'] for e in log if e['camera'] == 'CAM_FRONT'}
+    # A front frame with glaring headlights, or the sun in view, must differ from the
+    # clean copy; one without must be byte-identical. A sliver of sun may do either.
+    front, unsure = {}, set()
+    for e in log:
+        if e['camera'] == 'CAM_FRONT':
+            sun = e.get('sun', {}).get('visible', 0.0)
+            front[e['frame']] = e['glaring_headlights'] + (sun >= SUN_VISIBLE)
+            if 0.0 < sun < SUN_VISIBLE and not e['glaring_headlights']:
+                unsure.add(e['frame'])
     row['glare_unchanged'] = row['clean_changed'] = 0
     for step, frame in frame_of.items():
         a = os.path.join(run_dir, 'camera', 'CAM_FRONT', '%05d.jpg' % step)
@@ -585,6 +592,8 @@ def summarize_run(run_dir, root):
             continue
         with open(a, 'rb') as fa, open(b, 'rb') as fb:
             same = fa.read() == fb.read()
+        if frame in unsure:
+            continue
         if front.get(frame, 0) > 0 and same:
             row['glare_unchanged'] += 1
         elif front.get(frame, 0) == 0 and not same:

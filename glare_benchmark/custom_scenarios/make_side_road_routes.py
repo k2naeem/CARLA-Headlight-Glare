@@ -13,15 +13,19 @@ $CARLA_ROOT, as make_routes.py does. A spot is a junction where:
     - the ego has no traffic light, stop or give-way sign;
     - the road is straight and has no other junction for --distance metres before it.
 Each spot gets the hazard and one control, in turn (--all-controls for both). All of a
-spot's routes share one condition, car and speed, so none of those gives the hazard away.
-The condition changes from spot to spot: dark, street lights, wet road, high beams.
+spot's routes share one sun position, road, car and speed, so none of those gives the
+hazard away. They are for a low sun, which sits a few degrees to the side the car comes
+from, or straight ahead (SUN_LEFT), on a dry or a wet road; batch.py places it.
 
 Routes go to routes/side_road/<id>_<variant>_<town>.xml and into routes/index.json, for
 
     python batch.py run ~/glare_runs/t13_smoke --family side_road
 
-An id is the variant (71 hazard, 72 the car stays, 73 no car), the condition (0 dark,
-1 lit, 2 wet, 3 high beams) and the spot. They are drafts: running this again wipes them.
+An id is the variant (71 hazard, 72 the car stays, 73 no car), the road (0 dry, 2 wet)
+and the spot. To run one by hand, use the sun_offset index.json gives it:
+
+    python run.py run 71001 --glare 0 --sun 1 --sun-offset -3 --headlights scene
+ They are drafts: running this again wipes them.
 Keep the ones you like with ../catalogue/catalogue.py.
 """
 import argparse
@@ -40,8 +44,8 @@ FAMILY = 'side_road'
 TOPIC = 'T13'
 SCENARIO = 'GlareSideRoadPullOut'
 
-PULL_OUT = {'hazard': 'pull_out', 'hazard_lights': 'on', 'drive_off': 6, 'arrive_before': 1.2, 'hesitate': 1.5,
-            'glare_car': 'on', 'edge_gap': 1, 'car_gap': 1.5, 'street_lights': 'off', 'beams': 'low'}
+PULL_OUT = {'hazard': 'pull_out', 'hazard_lights': 'on', 'drive_off': 6, 'arrive_before': 1.5, 'hesitate': 1.5,
+            'glare_car': 'off', 'edge_gap': 1}
 # Variant name: (first route id, parameters).
 VARIANTS = {
     'SideRoad': (71000, PULL_OUT),
@@ -50,14 +54,15 @@ VARIANTS = {
 }
 CONTROLS = ('SideRoadStays', 'SideRoadNobody')
 # By spot, in turn. Each cycle has its own length, so they combine differently.
-MIX = ('dark', 'lit', 'wet', 'dark', 'high', 'lit', 'wet')
+MIX = ('dry', 'dry', 'wet', 'dry')
+SUN_LEFT = (3, 0, 6)                  # degrees the sun is left of the road ahead
 CARS = (('vehicle.audi.tt', '60,60,65'), ('vehicle.lincoln.mkz_2017', '150,150,155'),
         ('vehicle.nissan.micra', '25,30,45'), ('vehicle.mercedes.coupe', '120,20,20'))
 SPEEDS = (4.0, 3.5, 4.5)              # m/s while turning
 DISTANCE_M = 70.0                     # trigger point to the junction
 STRAIGHT_DEG = 8.0                    # how far the ego's way through may bend
 MAX_BEND_DEG = 10.0                   # and its road before the junction
-MAX_MEDIAN_M = 4.0                    # wider, and the stopped car's lamps are far from the ego's path
+MAX_MEDIAN_M = 4.0                    # wider, and the car has too far to cross
 SIDE_ROAD_M = 12.0                    # side road needed for the waiting car
 MIN_SPACING_M = 250.0
 # OpenDRIVE signal types: traffic light, give way, stop.
@@ -243,7 +248,7 @@ def main():
                 params = dict(params, hazard_model=model, hazard_color=color,
                               speed=SPEEDS[(k - 1) % len(SPEEDS)], **changes)
                 route_id = first_id + offset + k
-                label = variant + condition.capitalize()
+                label = variant + 'Sun' + ('Wet' if condition == 'wet' else '')
                 name = '%d_%s_%s' % (route_id, label, town)
                 path = os.path.join(out, name + '.xml')
                 route_xml(route_id, town, params, spot, first if walked else spot['start'],
@@ -253,7 +258,7 @@ def main():
                               'condition': condition, 'town': town, 'file': os.path.relpath(path, ROUTES),
                               'meet': [round(loc.x, 1), round(loc.y, 1)], 'junction': spot['junction'],
                               'signalised': False, 'lanes': spot['lanes'], 'median_m': spot['median'],
-                              'sun_offset': 0.0, 'approach_m': round(approach, 1),
+                              'light': 'sun', 'sun_offset': -float(SUN_LEFT[(k - 1) % len(SUN_LEFT)]), 'approach_m': round(approach, 1),
                               'est_duration_s': round(duration, 1)})
                 print('   %s  junction %d at (%.0f, %.0f), approach %.0f m, ~%.0f s, %d lane(s) each way%s'
                       % (name, spot['junction'], loc.x, loc.y, approach, duration, spot['lanes'],

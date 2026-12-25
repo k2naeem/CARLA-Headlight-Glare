@@ -7,7 +7,8 @@
 `run` takes every draft of custom_scenarios/routes (or --only 94,86 for some
 types) and hands them to the GPUs one at a time, a town's spots in turn, so
 that stopping early still leaves a balanced set. Each is run by run.py, with the
-glare settings of the catalogue's night_glare condition. It carries on through
+glare settings of the catalogue's night_glare condition, or day_glare for the side-road
+drafts, which are for a low sun. It carries on through
 crashes: a run that fails or hangs is tried once more, and only processes that
 the run itself started are stopped. Starting it again on the same folder skips
 the drafts that are done. If the first 3 hazard runs of a type all have the wrong
@@ -82,6 +83,15 @@ def pull_out_hidden(run_dir, events):
     return sum(e['glare_occluded'] for e in steps), len(steps)
 
 
+def sun_seen(run_dir, events):
+    """Mean share of the sun not hidden by buildings or trees in CAM_FRONT while the car pulls out."""
+    first, last = events['pullout_start']['frame'], events['pullout_in_lane']['frame']
+    with open(os.path.join(run_dir, 'glare_log.jsonl'), encoding='utf-8') as fh:
+        seen = [e['sun']['visible'] for e in map(json.loads, filter(str.strip, fh))
+                if e['camera'] == 'CAM_FRONT' and 'sun' in e and first <= e['frame'] <= last]
+    return sum(seen) / len(seen) if seen else 0.0
+
+
 def grade_pull_out(events, control, run_dir):
     """(grade, why, the ego's distance as the car enters its lane, hidden steps) of a side-road run."""
     if 'side_road_ready' not in events:
@@ -100,7 +110,7 @@ def grade_pull_out(events, control, run_dir):
     if gap > PULL_OUT_M[1]:
         return 'BAD', 'the ego was not close as the car entered the lane', gap, share
     if hidden < HIDDEN_STEPS or hidden < HIDDEN_SHARE * seen:
-        return 'CHECK', 'the glare hides little', gap, share
+        return 'CHECK', 'the glare hides little (%.0f%% of the sun in view)' % (100 * sun_seen(run_dir, events)), gap, share
     return 'GOOD', '', gap, share
 
 
@@ -116,7 +126,7 @@ def grade(run_dir):
     events = read_events(run_dir)
 
     def result(name, why=''):
-        if events.get('street_lights_on', {}).get('lights') == 0:
+        if events.get('street_lights_on', {}).get('lights') == 0 and info.get('light') != 'sun':
             why = ', '.join(filter(None, [why, 'no street lights here: as dark as unlit']))
         return dict(row, grade=name, why=why)
 
@@ -221,8 +231,10 @@ def run_draft(draft, gpu, slot, folder, timeout_s):
     out = os.path.join(folder, draft['id'])
     os.makedirs(out, exist_ok=True)
     before = set(runs_in(folder).get(draft['id'], []))
-    cmd = [sys.executable, os.path.join(HERE, 'run.py'), 'run', draft['id'], '--glare', '1',
-           '--glare-size', '2', '--headlights', 'scene', '--gpu', str(gpu), '--no-clean', '--out', out,
+    glare = ['--glare', '1', '--glare-size', '2']
+    if draft.get('light') == 'sun':              # as the catalogue's day_glare condition
+        glare = ['--glare', '0', '--sun', '1', '--sun-offset=%g' % draft['sun_offset']]
+    cmd = [sys.executable, os.path.join(HERE, 'run.py'), 'run', draft['id'], *glare, '--headlights', 'scene', '--gpu', str(gpu), '--no-clean', '--out', out,
            '--port', str(FIRST_PORT + 1000 * slot), '--tm-port', str(FIRST_TM_PORT + 1000 * slot)]
     ours, started = {}, time.time()
     running.append(ours)

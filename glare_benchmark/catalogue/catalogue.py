@@ -192,7 +192,9 @@ def write_table(saved):
 
 def tags_for(draft, params):
     tags = [draft['topic'], draft['town']]
-    if params.get('street_lights') == 'off':
+    if draft.get('light') == 'sun':
+        tags.append('low-sun')
+    elif params.get('street_lights') == 'off':
         tags.append('unlit')
     elif params.get('street_lights') == 'on':
         tags.append('lit')
@@ -284,7 +286,8 @@ def cmd_keep(args):
     offset = float(draft.get('sun_offset', 0.0) if args.sun_offset is None else args.sun_offset)
     azimuth = sun_azimuth(draft['file'], offset)
     all_conditions = conditions(offset, azimuth, args.glare, args.glare_size, args.sun, args.sun_altitude)
-    wanted = list(all_conditions) if args.conditions == 'all' else [c.strip() for c in args.conditions.split(',')]
+    sun_only = draft.get('light') == 'sun'               # nothing glares in these at night
+    wanted = [c for c in all_conditions if c.startswith('day') or not sun_only] if args.conditions == 'all' else [c.strip() for c in args.conditions.split(',')]
     unknown = [c for c in wanted if c not in all_conditions]
     if unknown:
         sys.exit('Unknown condition(s): %s (have %s)' % (', '.join(unknown), ', '.join(all_conditions)))
