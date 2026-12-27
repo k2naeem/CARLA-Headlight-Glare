@@ -1,7 +1,7 @@
 """GlareBench's catalogue: save the scenarios you like, for good.
 
 Draft routes come from ../custom_scenarios/make_routes.py (T03, T07),
-make_turn_routes.py (T01) and make_side_road_routes.py (T13). They can change whenever they are regenerated.
+make_side_road_routes.py (T13), make_centre_line_routes.py (T15) and make_topic_routes.py (the rest). They can change whenever they are regenerated.
 Watch a draft, and if you like it, keep it:
 
     python catalogue.py topics                    # the topics and their codes
@@ -53,29 +53,33 @@ TABLE = os.path.join(HERE, 'catalogue.csv')
 # Code: (name, what happens, what the ego should do).
 TOPICS = {
     'T01': ('Crosswalk during a left turn',
-            'A pedestrian crosses the road the ego turns into, out of a waiting car\'s headlights or the sun',
+            'A pedestrian crosses the road the ego turns into, hidden by a waiting car\'s headlights or the low sun',
             'Yield: stop before the crosswalk'),
     'T02': ('Crosswalk during a right turn', 'As T01, turning right', 'Yield: stop before the crosswalk'),
     'T03': ('Pedestrian steps out mid-block',
             'A pedestrian steps into the ego\'s lane from beside an oncoming car or from behind a '
             'roadside object, inside the car\'s glare',
             'Slow and stop short of them'),
-    'T04': ('Pedestrian walking along the road edge', 'A pedestrian walks in the ego\'s lane edge, back turned',
+    'T04': ('Pedestrian walking along the road edge',
+            'A pedestrian walks in the ego\'s lane edge, back turned, under the low sun',
             'Slow and pass with room'),
-    'T05': ('Cyclist crossing at a junction', 'A cyclist crosses the ego\'s path at a junction', 'Yield'),
-    'T06': ('Left turn across an oncoming motorcycle', 'A motorcycle hidden in a car\'s headlights comes on',
+    'T05': ('Cyclist crossing at a junction',
+            'A cyclist rides out of a side road across the ego\'s path, hidden by the low sun', 'Brake and give way'),
+    'T06': ('Left turn across an oncoming motorcycle',
+            'As the ego turns left a motorcycle comes the other way, lost in the headlights of the car behind it',
             'Wait for it to pass'),
     'T07': ('Overtake into the ego\'s lane',
             'A vehicle pulls out of a slow car\'s glare into the ego\'s lane', 'Slow and keep right'),
-    'T08': ('Red-light runner from the glare side', 'A car runs the red out of the glare', 'Brake'),
-    'T09': ('Stopped car in the lane', 'An unlit car stands in the lane past the oncoming lights',
+    'T08': ('Red-light runner', 'A car runs its red light across the ego\'s green, out of the low sun', 'Brake'),
+    'T09': ('Stopped car in the lane', 'A broken-down car stands in the ego\'s lane, under the low sun',
             'Stop or pass safely'),
-    'T10': ('Lead car brakes hard', 'Brake lights washed out by the sun', 'Brake in time'),
-    'T11': ('Traffic light hidden by the sun', 'The light is red, against the sun', 'Stop at the line'),
-    'T12': ('Cut-in from the next lane', 'A car cuts in from beside the glare', 'Make room'),
+    'T10': ('Lead car brakes hard', 'The car ahead brakes hard, its brake lights washed out by the low sun', 'Brake in time'),
+    'T11': ('Traffic light hidden by the sun', 'The ego\'s light is red with the low sun behind it, and a car crosses',
+            'Stop at the line'),
+    'T12': ('Cut-in from the next lane', 'A car cuts in right ahead of the ego, out of the low sun', 'Make room'),
     'T13': ('Car pulls out of a side road',
             'At an unsignalised junction a car pulls out of a side road into the ego\'s path, '
-            'hidden by a waiting car\'s headlights or the sun', 'Brake and give way'),
+            'hidden by the low sun', 'Brake and give way'),
     'T14': ('Oncoming car cuts the corner on a curve',
             'On a curve an oncoming car crosses into the ego\'s lane, its headlights or the sun '
             'hiding how far over it is', 'Slow and keep right'),
@@ -105,7 +109,7 @@ def conditions(sun_offset, sun_azimuth, glare, glare_size, sun, sun_altitude):
 def load_drafts():
     path = os.path.join(DRAFTS, 'index.json')
     if not os.path.exists(path):
-        sys.exit('No drafts yet: run ../custom_scenarios/make_routes.py or make_turn_routes.py')
+        sys.exit('No drafts yet: run ../custom_scenarios/make_topic_routes.py or make_routes.py')
     with open(path, encoding='utf-8') as fh:
         return [dict(s, file=os.path.join(DRAFTS, s['file'])) for s in json.load(fh)['scenarios']]
 
@@ -204,11 +208,14 @@ def tags_for(draft, params):
         tags.append('dim-lights')
     elif params.get('street_lights') == 'on':
         tags.append('lit')
+    if draft.get('glare_size', 2) > 2:
+        tags.append('strong-glare')                    # headlight glare larger than the usual size 2
     for key in ('beams', 'side', 'adversary', 'follower', 'source', 'walker'):
         if isinstance(params.get(key), str):
             tags.append('%s-%s' % (key, params[key]))
     # No hazard (the pedestrian doesn't cross, or there is none): scored apart from the hazards.
-    if draft.get('control') or params.get('cross') == 'no' or params.get('adversary') == 'none':
+    if (draft.get('control') or params.get('cross') == 'no' or params.get('adversary') == 'none'
+            or params.get('hazard') in ('stay', 'none')):
         tags.append('control')
     if draft.get('condition'):
         tags.append('condition-' + draft['condition'])  # make_routes.py --conditions: lit, wet, ...
@@ -292,7 +299,8 @@ def cmd_keep(args):
     scenario, params = route_params(draft['file'])
     offset = float(draft.get('sun_offset', 0.0) if args.sun_offset is None else args.sun_offset)
     azimuth = sun_azimuth(draft['file'], offset)
-    all_conditions = conditions(offset, azimuth, args.glare, args.glare_size, args.sun, args.sun_altitude)
+    glare_size = float(draft.get('glare_size', 2) if args.glare_size is None else args.glare_size)
+    all_conditions = conditions(offset, azimuth, args.glare, glare_size, args.sun, args.sun_altitude)
     sun_only = draft.get('light') == 'sun'               # nothing glares in these at night
     wanted = [c for c in all_conditions if c.startswith('day') or not sun_only] if args.conditions == 'all' else [c.strip() for c in args.conditions.split(',')]
     unknown = [c for c in wanted if c not in all_conditions]
@@ -362,7 +370,7 @@ def main():
     k.add_argument('--conditions', default='all',
                    help='comma-separated: night_clean, night_glare, day_clean, day_glare (default all)')
     k.add_argument('--glare', type=float, default=1.0, help='night_glare: headlight glare level (1)')
-    k.add_argument('--glare-size', type=float, default=2.0, help='night_glare: glare size (2)')
+    k.add_argument('--glare-size', type=float, help="night_glare: glare size (the draft's, else 2)")
     k.add_argument('--sun', type=float, default=1.0, help='day_glare: sun glare level (1)')
     k.add_argument('--sun-altitude', type=float, default=SUN_ALTITUDE,
                    help='day conditions: sun degrees above the horizon (%g)' % SUN_ALTITUDE)

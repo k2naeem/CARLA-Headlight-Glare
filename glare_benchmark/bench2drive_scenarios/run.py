@@ -69,7 +69,7 @@ INDEX = os.path.join(SCENARIOS, 'index.json')
 CUSTOM = os.path.join(os.path.dirname(HERE), 'custom_scenarios')
 CUSTOM_ROUTES = os.path.join(CUSTOM, 'routes')       # written by custom_scenarios/make_routes.py
 SUN_VISIBLE = 0.05                                    # share of the sun unhidden that must show as glare
-CUSTOM_MODULES = ('glare_popout.py',)                # our scenario classes
+CUSTOM_MODULES = ('glare_popout.py', 'glare_topics.py')      # our scenario classes
 CATALOGUE = os.path.join(os.path.dirname(HERE), 'catalogue')   # saved scenarios (catalogue.py)
 
 # Sun glare. Used when --sun is on and no angle is given: a low sun just above

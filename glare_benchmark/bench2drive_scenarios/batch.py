@@ -3,6 +3,7 @@
     python batch.py run ~/glare_runs/urban1 --gpus 1,2 --hours 10
     python batch.py run ~/glare_runs/t13 --family side_road     # T13: a car out of a side road
     python batch.py run ~/glare_runs/t15 --family centre_line   # T15: waiting on the centre line
+    python batch.py run ~/glare_runs/night1 --family t04,t09    # topics of make_topic_routes.py
     python batch.py report ~/glare_runs/urban1          # any time, also while it runs
 
 `run` takes every draft of custom_scenarios/routes (or --only 94,86 for some
@@ -20,7 +21,8 @@ timing, the rest of that type is skipped. The route files are copied to
 
     GOOD     the pedestrian enters the ego's lane just ahead of it, and glare
              hides them for a good part of the time they are in view
-    CHECK    the timing is right but the glare hides little: watch the video
+    CHECK    the timing is right but the glare hides little, or no longer hides them in the last
+             two seconds: watch the video
     BAD      the pedestrian never enters the lane, or only once the ego has gone
     CONTROL  a control whose events are as they should be
     FAILED   the run crashed or its glare checks failed (see run.log)
@@ -47,10 +49,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 # The drafts of each family: the generator in custom_scenarios that writes them.
 FAMILIES = {'glare_popout': 'make_routes.py', 'side_road': 'make_side_road_routes.py',
             'centre_line': 'make_centre_line_routes.py', 'dim': 'make_dim_routes.py'}
+TOPIC_MAKER = 'make_topic_routes.py'       # writes the rest, one family per topic: t01, t04, ...
 FIRST_PORT, FIRST_TM_PORT = 30000, 50000    # the first GPU's; each next one 1000 higher
 IN_LANE_M = 10.0          # ego to pedestrian, centre to centre, as they enter its lane
 PULL_OUT_M = (1.0, 20.0)  # ego's front to the conflict point, as the side-road car enters its lane
 HIDDEN_STEPS, HIDDEN_SHARE = 5, 0.33
+LATE_S, LATE_SHARE = 2.0, 0.4               # and the glare must still hide it this much of the last seconds
+WATCH_S = 5.0                               # how long before a topic's critical moment to look
 GIVE_UP_AFTER = 3         # hazard runs of a type, all BAD
 MIN_DISK_GB = 20
 
@@ -73,17 +78,42 @@ def read_events(run_dir):
         return {e['event']: e for e in map(json.loads, filter(str.strip, fh))}
 
 
-def pull_out_hidden(run_dir, events):
-    """(steps the glare hides the car that pulls out, steps it is in view and stands out in the
-    clean frame), from when it sets off until its front enters the ego's lane."""
-    path = os.path.join(run_dir, 'hazard_glare.jsonl')
+def read_labels(run_dir, name):
+    path = os.path.join(run_dir, name)
     if not os.path.exists(path):
-        return 0, 0
-    first, last = events['pullout_start']['frame'], events['pullout_in_lane']['frame']
+        return []
     with open(path, encoding='utf-8') as fh:
-        steps = [e for e in map(json.loads, filter(str.strip, fh))
-                 if first <= e['frame'] <= last and e['pixels'] and e['visible_clean']]
-    return sum(e['glare_occluded'] for e in steps), len(steps)
+        return [json.loads(line) for line in fh if line.strip()]
+
+
+def hidden_steps(run_dir, names, first, last):
+    """[(frame, hidden)] for each step between two frames where the hazard stands out without glare
+    in some front camera. It is hidden if glare hides it in every camera that would show it."""
+    steps = {}
+    for name in names:
+        for e in read_labels(run_dir, name):
+            if first <= e['frame'] <= last and e['pixels'] and e.get('visible_clean', True):
+                hidden = e.get('glare_occluded', e['hidden'])
+                steps[e['frame']] = steps.get(e['frame'], True) and hidden
+    return sorted(steps.items())
+
+
+def seen_late(steps, last):
+    """'' if the glare still hides the hazard near the end, else why not: hidden long before and in
+    plain view just before it matters tests nothing."""
+    late = [hidden for frame, hidden in steps if frame > last - LATE_S * 10]
+    if len(late) >= 5 and sum(late) < LATE_SHARE * len(late):
+        return 'in plain view for most of the last %g s' % LATE_S
+    return ''
+
+
+def verdict(steps, last):
+    """('GOOD' or 'CHECK', why) from hidden_steps()."""
+    hidden = sum(h for _, h in steps)
+    if hidden < HIDDEN_STEPS or hidden < HIDDEN_SHARE * len(steps):
+        return 'CHECK', 'the glare hides little'
+    late = seen_late(steps, last)
+    return ('CHECK', late) if late else ('GOOD', '')
 
 
 def sun_seen(run_dir, first, last):
@@ -105,16 +135,47 @@ def grade_pull_out(events, control, run_dir):
     if 'pullout_in_lane' not in events:
         return 'BAD', 'the car never entered the lane', '', ''
     gap = events['pullout_in_lane']['ego_gap_m']
-    hidden, seen = pull_out_hidden(run_dir, events)
-    share = '%d/%d' % (hidden, seen)
+    first, last = events['pullout_start']['frame'], events['pullout_in_lane']['frame']
+    steps = hidden_steps(run_dir, ['hazard_glare.jsonl', 'side_glare.jsonl'], first, last)
+    share = '%d/%d' % (sum(h for _, h in steps), len(steps))
     if gap < PULL_OUT_M[0]:
         return 'BAD', 'the ego was there or past as the car entered the lane', gap, share
     if gap > PULL_OUT_M[1]:
         return 'BAD', 'the ego was not close as the car entered the lane', gap, share
-    if hidden < HIDDEN_STEPS or hidden < HIDDEN_SHARE * seen:
-        return 'CHECK', 'the glare hides little (%.0f%% of the sun in view)' % (
-            100 * sun_seen(run_dir, events['pullout_start']['frame'], events['pullout_in_lane']['frame'])), gap, share
-    return 'GOOD', '', gap, share
+    name, why = verdict(steps, last)
+    return name, why and why + ' (%.0f%% of the sun in view)' % (100 * sun_seen(run_dir, first, last)), gap, share
+
+
+# What the glare agent writes about each kind of hazard.
+WATCHED = {'walker': ['road_user_glare.jsonl', 'side_glare.jsonl'],
+           'vehicle': ['hazard_glare.jsonl', 'side_glare.jsonl'], 'signal': ['signal_glare.jsonl']}
+
+
+def grade_topic(events, info, run_dir):
+    """(grade, why, the ego's distance at the critical moment, hidden steps) of a glare_topics.py run
+    or an overtake (T07): they log the same events."""
+    if 'hazard_ready' not in events:
+        return 'FAILED', 'the scenario never started', '', ''
+    if info.get('control'):
+        if 'hazard_critical' in events:
+            return 'BAD', 'a control, but the hazard acted', '', ''
+        if 'hazard_stayed' not in events:
+            return 'CHECK', 'the ego never got past it', '', ''
+        return 'CONTROL', '', '', ''
+    if 'hazard_critical' not in events:
+        return 'BAD', 'it never came into the ego\'s way' if 'hazard_start' in events else 'the hazard never started', '', ''
+    last, gap = events['hazard_critical']['frame'], events['hazard_critical'].get('ego_gap_m', '')
+    allowed = info.get('gap_m')
+    steps = hidden_steps(run_dir, WATCHED[info.get('watch', 'vehicle')], last - WATCH_S * 10, last)
+    share = '%d/%d' % (sum(h for _, h in steps), len(steps))
+    if allowed and gap != '' and not allowed[0] <= gap <= allowed[1]:
+        return 'BAD', 'the ego was %s when it came' % ('past' if gap < allowed[0] else 'still far away'), gap, share
+    if not steps:
+        return 'CHECK', 'the hazard was not in view of a front camera', gap, share
+    name, why = verdict(steps, last)
+    if why and info.get('light') == 'sun':
+        why += ' (%.0f%% of the sun in view)' % (100 * sun_seen(run_dir, last - WATCH_S * 10, last))
+    return name, why, gap, share
 
 
 def grade(run_dir):
@@ -145,6 +206,9 @@ def grade(run_dir):
     if info.get('family') == 'side_road':
         name, why, row['in_lane_m'], row['hidden'] = grade_pull_out(events, info.get('control'), run_dir)
         return result(name, why)
+    if info.get('watch'):
+        name, why, row['in_lane_m'], row['hidden'] = grade_topic(events, info, run_dir)
+        return result(name, why)
     if 'popout_start' not in events:
         return result('FAILED', 'the scenario never started')
     if info.get('control'):
@@ -165,7 +229,9 @@ def grade(run_dir):
             why += ' (%.0f%% of the sun in view)' % (
                 100 * sun_seen(run_dir, events['popout_start']['frame'], events['popout_in_lane']['frame']))
         return result('CHECK', why)
-    return result('GOOD')
+    last = events['popout_in_lane']['frame']
+    late = seen_late(hidden_steps(run_dir, ['road_user_glare.jsonl'], last - LATE_S * 10, last), last)
+    return result('CHECK', late) if late else result('GOOD')
 
 
 def runs_in(folder):
@@ -239,7 +305,7 @@ def run_draft(draft, gpu, slot, folder, timeout_s):
     out = os.path.join(folder, draft['id'])
     os.makedirs(out, exist_ok=True)
     before = set(runs_in(folder).get(draft['id'], []))
-    glare = ['--glare', '1', '--glare-size', '2']
+    glare = ['--glare', '1', '--glare-size', '%g' % draft.get('glare_size', 2)]
     if draft.get('light') == 'sun':              # as the catalogue's day_glare condition
         glare = ['--glare', '0', '--sun', '1', '--sun-offset=%g' % draft['sun_offset']]
     cmd = [sys.executable, os.path.join(HERE, 'run.py'), 'run', draft['id'], *glare, '--headlights', 'scene', '--gpu', str(gpu), '--no-clean', '--out', out,
@@ -293,11 +359,12 @@ def cmd_run(args):
             sys.exit('%s is not set to a folder in this window (see README.md).' % name)
     folder = os.path.abspath(os.path.expanduser(args.folder))
     only = [v.strip() for v in args.only.split(',') if v.strip()]
-    drafts = [s for s in runner.load_index() if s.get('family') == args.family and not s.get('conditions')
+    families = [f.strip().lower() for f in args.family.split(',') if f.strip()]
+    drafts = [s for s in runner.load_index() if s.get('family') in families and not s.get('conditions')
               and (not only or any(s['id'].startswith(o) for o in only))]
     if not drafts:
         sys.exit('No %s drafts to run. Write some with custom_scenarios/%s.'
-                 % (args.family, FAMILIES[args.family]))
+                 % (args.family, ' or '.join(sorted({FAMILIES.get(f, TOPIC_MAKER) for f in families}))))
     os.makedirs(folder, exist_ok=True)
 
     # The folder belongs to one set of drafts: an id means another place after make_routes.py.
@@ -421,7 +488,8 @@ def main():
     sub.required = True
     r = sub.add_parser('run', help='run every draft that is not done yet')
     r.add_argument('folder', help='where this batch is saved')
-    r.add_argument('--family', choices=sorted(FAMILIES), default='glare_popout', help='which drafts (default %(default)s)')
+    r.add_argument('--family', default='glare_popout',
+                   help='which drafts, comma-separated: %s, or topics such as t04,t09 (default %%(default)s)' % ', '.join(FAMILIES))
     r.add_argument('--gpus', default='1', help='comma-separated (default 1)')
     r.add_argument('--only', default='', help='draft ids, or the first digits of a type (94,86; 942 for wet 94s)')
     r.add_argument('--hours', type=float, default=10.0, help='start no run after this long (default 10)')

@@ -55,7 +55,8 @@ import os
 import re
 import statistics
 
-HAZARD_EVENTS = ('popout_walk', 'overtake_swing', 'crosswalk_walk', 'pullout_start')    # the moment each of our scenarios turns dangerous
+# The moment each of our scenarios turns dangerous.
+HAZARD_EVENTS = ('popout_walk', 'overtake_swing', 'pullout_start', 'hazard_start')
 WINDOW_S = 6.0                                       # how long after it to look
 CURVE = (-2.0, 6.0)                                  # speed curve, seconds around it
 STEP_S = 0.1                                         # 10 Hz

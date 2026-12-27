@@ -291,30 +291,70 @@ enough, so those runs usually end in a collision too. This is expected: for
 now the runs are about the images. Brakes and
 collisions mean something once DeepSight drives (`--driver deepsight`).
 
-## Crosswalk during a left turn (catalogue topic T01)
+## The other topics: T01, T02, T04 to T12, T14
 
-`GlareTurnCrosswalk`: the ego turns left at a junction and a pedestrian
-crosses the road it turns into, on the crosswalk. A lit car waits just
-behind that crosswalk in the road's inbound lane, facing the ego, so as the
-ego comes out of the turn the pedestrian walks out right in front of its
-headlamps (`side="far"`; `near` starts from the ego's kerb). The pedestrian
-sets off when the ego is `release_dist` (18 m) away and logs
-`crosswalk_walk`. The pedestrian's model is fixed in the route
-(`walker.pedestrian.0001`), so every run looks the same.
+`glare_topics.py` holds their scenarios (T07 is `GlareOncomingOvertake` in
+`glare_popout.py`) and `make_topic_routes.py` writes their drafts:
 
 ```bash
-python make_turn_routes.py
+python make_topic_routes.py T04 T09 --towns Town12,Town13 --count 8 --explain
 ```
 
-It finds left turns from the leftmost lane onto a two-way road with a
-crosswalk at its mouth, up to three junctions per town, and writes two
-variants per junction: `TurnCrosswalkDark` (99001+, street lights off) and
-`TurnCrosswalkLit` (99501+). By day (`run.py --sun`, or the catalogue's day
-conditions) the sun goes along the road turned into, behind the crosswalk:
-the index's `sun_offset` says where.
+Then, from `../bench2drive_scenarios`, look whether the sun is in view at those
+places (seconds each, before runs of 40 minutes), and run them:
 
-This scenario has not been run yet: watch the first NPC runs for where the
-pedestrian and the waiting car end up before keeping any.
+```bash
+python scout.py --family t04,t09 --gpu 1 --keep 4
+```
+
+```bash
+python batch.py run ~/glare_runs/night1 --family t04,t09 --gpus 1,2 --timeout 70
+```
+
+| Topic | What happens | Hidden by |
+|---|---|---|
+| T01, T02 | The ego turns left or right into a road someone is crossing | A waiting car's headlights behind them, or the sun |
+| T04 | Someone walks in the lane's edge, back turned | The sun |
+| T05 | A cyclist rides out of a side road across the ego's way | The sun |
+| T06 | A motorcycle comes the other way as the ego turns left | The headlights of the car behind it, or the sun |
+| T07 | An oncoming car or motorcycle overtakes in the ego's lane | The slower car's headlights and its own, or the sun |
+| T08 | A car runs its red light across the ego's green | The sun |
+| T09 | A broken-down car stands in the lane | The sun |
+| T10 | The car ahead brakes hard | The sun |
+| T11 | The ego's light is red, and a car crosses | The sun, behind the light |
+| T12 | A car cuts in from the lane to the right | The sun |
+| T14 | An oncoming car cuts the corner of a right-hand bend | Its own headlights, or the sun |
+
+**Where the glare goes.** Measured with our glare on real frames, a sun 8 degrees
+up hides anything within about 12 degrees to either side of it; by 20 degrees
+nothing. So `make_topic_routes.py` works out in which direction the ego sees the
+hazard in the last three seconds and puts the sun there (`sun_offset`). Something
+on a collision course stays in nearly the same direction all the way in, so it
+stays hidden. Headlights hide only what is right at the lamps, narrow and
+head-on, which is why just T01, T02, T06, T07 and T14 have night versions.
+
+**Strong glare (a test).** `T05H` and `T09H` hide the cyclist and the stopped car
+with headlights instead: a car waiting to turn left lets the cyclist through, who
+stops in front of its lamps and then rides on into the ego's lane, or four oncoming cars stand in line beside the stopped one. At the usual
+glare size 2 that hides little, so they run at size 3 (`glare_size` in the index),
+as do their controls. They have families of their own, `t05h` and `t09h`, and the
+catalogue tags them `strong-glare`: don't compare them with size 2 scenarios.
+
+**Controls.** `hazard="stay"`: the same road users come and do nothing wrong (the
+runner stops at its red, the car keeps its lane, the walker stays on the verge).
+`hazard="none"`: they are not there. For T11 the light is then green.
+
+**Timing.** Whatever is to meet the ego works out its pace from the ego's speed at
+every step. An ego that never reacts is hit, one that brakes when the hazard
+starts is not, at 6.5, 8.3 and 10 m/s on the stand-ins.
+
+**Events.** All log `hazard_ready`, `hazard_start`, `hazard_critical` (it enters the
+ego's way, or the ego must brake now) and, for controls, `hazard_stayed`.
+`batch.py` grades from the last five seconds before `hazard_critical`, in all three
+front cameras: something that crosses fast is first seen in a side one.
+
+None of these has run in CARLA yet. Watch the first runs of each topic for where
+everything stands before keeping any.
 
 ## Car pulls out of a side road (catalogue topic T13)
 
@@ -420,7 +460,7 @@ the sun by, so a longer approach that bends doesn't move the sun.
 
 ## Keeping the good ones
 
-Routes written by `make_routes.py` and `make_turn_routes.py` are drafts:
+Routes written by the `make_*routes.py` scripts are drafts:
 regenerating them can move them. Save the ones you like with
 `../catalogue/catalogue.py keep <id>`, which copies them for good with their
 conditions and seed. See [the catalogue](../catalogue/README.md).

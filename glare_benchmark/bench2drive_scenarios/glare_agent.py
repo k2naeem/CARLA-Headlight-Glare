@@ -40,6 +40,8 @@ Writes to $GLARE_OUTPUT (run.py sets one folder per route):
                                   in CAM_FRONT the glare washes out (see _label_road_users)
     hazard_glare.jsonl            per step: the same for a scenario's hazard vehicle
                                   (see _label_hazards)
+    side_glare.jsonl              per step: both of these in the two side front cameras
+    signal_glare.jsonl            per step: the same for the traffic light a scenario watches
 """
 import copy
 import json
@@ -70,6 +72,9 @@ DRIVING_SPEED_MS = 1.0             # above this once = driving, not parked
 
 # CARLA 0.9.15 semantic classes of the road users glare can hide.
 ROAD_USER_LABELS = (12, 13, 19)    # pedestrian, rider, bicycle
+BICYCLE_LABELS = (13, 19)
+SIGNAL_LABEL = 7
+SIDE_CAMERAS = ('CAM_FRONT_LEFT', 'CAM_FRONT_RIGHT')
 WASHED_COVER = 0.5                 # a pixel pushed at least half way to white is washed out
 # Contrast of a road user against the RING_PX ring of pixels around it, (a - b) / (a + b + 20)
 # on grey levels (the 20 keeps JPEG noise in near-black scenes from counting). Below
@@ -119,6 +124,7 @@ class GlareAgent(NpcAgent):
         self._parked_ids = set()       # vehicles in range never seen moving
         self._lit_ids = set()          # vehicles whose lights this agent has taken over
         self._max_in_range = 0
+        self._signal = None            # the traffic light a scenario watches
         injector = self.inputs._glare
         if injector is not None:
             injector.vehicle_filter = lambda actor: actor.id in self._driving_ids
@@ -216,17 +222,18 @@ class GlareAgent(NpcAgent):
         if seg is None:
             return
         mask = np.isin(seg, ROAD_USER_LABELS)
-        mask = self._only_hazard_walker(mask, cam, frame)
+        marked = self._hazard_walker(mask, cam, frame)
+        mask = mask if marked is None else marked
         if not mask.any():
             return
         cover = self._cover(mask)
         if cover is not None:
             self._append('road_user_glare.jsonl', dict({'step': self.inputs.step, 'frame': frame}, **cover))
 
-    def _only_hazard_walker(self, mask, cam, frame):
-        """`mask` kept to the box of the walker with HAZARD_ROLE; as it is if there is none."""
+    def _hazard_walker(self, mask, cam, frame):
+        """`mask` kept to the box of the walker with HAZARD_ROLE; None if there is none."""
         if frame not in cam.pose:
-            return mask
+            return None
         marked = False
         keep = np.zeros_like(mask)
         cam_matrix, _ = self.inputs._glare.camera_pose(cam, cam.pose[frame])
@@ -244,7 +251,7 @@ class GlareAgent(NpcAgent):
             if footprint is not None:
                 x0, y0, x1, y1 = footprint[:4]
                 keep[y0:y1, x0:x1] = True
-        return mask & keep if marked else mask
+        return mask & keep if marked else None
 
     def _label_hazards(self, frame):
         """Record how much of each hazard vehicle in CAM_FRONT is hidden, and by what.
@@ -260,7 +267,15 @@ class GlareAgent(NpcAgent):
         in the clean frame but not once glared. Lights on or off, it is
         labelled. Needs glare on (the seg camera only runs then).
         """
-        cam = self._front_cam()
+        for entry, mask in self._hazard_vehicles(self._front_cam(), frame):
+            cover = self._cover(mask) if mask.any() else None
+            entry.update(cover or {'pixels': 0, 'mean_cover': 0.0, 'washed': 0.0, 'hidden': False,
+                                   'clean_contrast': 0.0, 'glared_contrast': 0.0, 'visible_clean': False,
+                                   'glare_occluded': False})
+            self._append('hazard_glare.jsonl', entry)
+
+    def _hazard_vehicles(self, cam, frame):
+        """(log entry, the pixels `cam` sees of it) of each hazard vehicle in front of `cam`."""
         if cam is None or frame not in cam.pose or cam.seg.get(frame) is None:
             return
         seg, depth = cam.seg[frame], cam.depth.get(frame)
@@ -284,27 +299,76 @@ class GlareAgent(NpcAgent):
             # A tight depth match, so the lead car a few metres in front is not counted.
             own = detected_vehicle_mask(footprint, depth, seg, (cam.width, cam.height), depth_tol_m=1.5,
                                         depth_tol_frac=0.04,
-                                        tags=TWO_WHEELER_TAGS if lamps == 1 else VEHICLE_TAGS)
+                                        tags={0: BICYCLE_LABELS, 1: TWO_WHEELER_TAGS}.get(lamps, VEHICLE_TAGS))
             mask = np.zeros(seg.shape, dtype=bool)
             mask[y0:y1, x0:x1] = own
             entry = {'step': self.inputs.step, 'frame': frame, 'actor': actor.id,
                      'type': actor.type_id, 'lights_on': lit,
                      'distance_m': round(float(footprint[4]), 1), 'footprint_px': (x1 - x0) * (y1 - y0)}
-            cover = self._cover(mask) if mask.any() else None
-            entry.update(cover or {'pixels': 0, 'mean_cover': 0.0, 'washed': 0.0, 'hidden': False,
-                                   'clean_contrast': 0.0, 'glared_contrast': 0.0, 'visible_clean': False,
-                                   'glare_occluded': False})
-            self._append('hazard_glare.jsonl', entry)
+            yield entry, mask
+
+    def _label_sides(self, frame, input_data):
+        """The scenario's hazard, vehicle or walker, in the two side front cameras: something that
+        crosses fast, or a road the ego turns into, is seen there before CAM_FRONT sees it."""
+        injector = self.inputs._glare
+        for cam_id in SIDE_CAMERAS:
+            cam = injector.cameras.get(cam_id) if injector is not None else None
+            if cam is None or cam_id not in input_data or cam.seg.get(frame) is None:
+                continue
+            masks = [mask for _, mask in self._hazard_vehicles(cam, frame)]
+            walker = self._hazard_walker(np.isin(cam.seg[frame], ROAD_USER_LABELS), cam, frame)
+            for mask in masks + ([walker] if walker is not None else []):
+                if not mask.any():
+                    continue
+                clean = cv2.cvtColor(np.ascontiguousarray(input_data[cam_id][1][:, :, :3]), cv2.COLOR_BGR2GRAY)
+                cover = self._cover(mask, cam_id, clean)
+                if cover is not None:
+                    self._append('side_glare.jsonl', dict({'step': self.inputs.step, 'frame': frame,
+                                                           'camera': cam_id}, **cover))
+
+    def _label_signal(self, frame):
+        """How much the glare hides the traffic light a scenario watches (its boxes are in
+        watched_signal.json, from glare_topics.py's SetSignals): the light box CAM_FRONT sees most of."""
+        cam = self._front_cam()
+        path = os.path.join(self.save_dir, 'watched_signal.json')
+        if cam is None or frame not in cam.pose or cam.seg.get(frame) is None or not os.path.exists(path):
+            return
+        if self._signal is None:
+            with open(path, encoding='utf-8') as fh:
+                self._signal = json.load(fh)
+        cam_matrix, _ = self.inputs._glare.camera_pose(cam, cam.pose[frame])
+        best = None
+        for box in self._signal['boxes']:
+            x, y, z = box['location']
+            yaw = math.radians(box['yaw'])
+            c, s = math.cos(yaw), math.sin(yaw)
+            rec = {'matrix': [[c, -s, 0, x], [s, c, 0, y], [0, 0, 1, z], [0, 0, 0, 1]],
+                   'extent': tuple(max(e, 0.1) + 0.05 for e in box['extent']), 'bb_center': (0.0, 0.0, 0.0)}
+            footprint = project_vehicle_footprint(rec, cam_matrix, cam.K, (cam.width, cam.height))
+            if footprint is None:
+                continue
+            x0, y0, x1, y1 = footprint[:4]
+            mask = np.zeros(cam.seg[frame].shape, dtype=bool)
+            mask[y0:y1, x0:x1] = cam.seg[frame][y0:y1, x0:x1] == SIGNAL_LABEL
+            if mask.any() and (best is None or mask.sum() > best[0].sum()):
+                best = (mask, footprint[4], x0, y0)
+        cover = self._cover(best[0]) if best is not None else None
+        if cover is not None:
+            self._append('signal_glare.jsonl', dict({'step': self.inputs.step, 'frame': frame,
+                                                     'distance_m': round(float(best[1]), 1),
+                                                     'pixel': [best[2], best[3]]}, **cover))
 
     def _front_cam(self):
         injector = self.inputs._glare
         return injector.cameras.get('CAM_FRONT') if injector is not None else None
 
-    def _cover(self, mask):
-        """Pixel count and how far the glare pushed `mask`'s pixels toward white, on this step's JPEGs."""
+    def _cover(self, mask, cam_id='CAM_FRONT', clean=None):
+        """Pixel count and how far the glare pushed `mask`'s pixels toward white, on this step's JPEGs
+        (only CAM_FRONT's clean frame is saved; pass another camera's, in grey)."""
         step = self.inputs.step
-        clean = cv2.imread(os.path.join(self.clean_dir, '%05d.jpg' % step), cv2.IMREAD_GRAYSCALE)
-        glared = cv2.imread(os.path.join(self.save_dir, 'camera', 'CAM_FRONT', '%05d.jpg' % step),
+        if clean is None:
+            clean = cv2.imread(os.path.join(self.clean_dir, '%05d.jpg' % step), cv2.IMREAD_GRAYSCALE)
+        glared = cv2.imread(os.path.join(self.save_dir, 'camera', cam_id, '%05d.jpg' % step),
                             cv2.IMREAD_GRAYSCALE)
         if clean is None or glared is None or clean.shape != mask.shape or glared.shape != mask.shape:
             return None
@@ -383,6 +447,8 @@ class GlareAgent(NpcAgent):
         self._debug_front(input_data)
         self._label_road_users(input_data['CAM_FRONT'][0])
         self._label_hazards(input_data['CAM_FRONT'][0])
+        self._label_sides(input_data['CAM_FRONT'][0], input_data)
+        self._label_signal(input_data['CAM_FRONT'][0])
         return super().run_step(input_data, timestamp)
 
     def destroy(self):

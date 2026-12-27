@@ -165,7 +165,7 @@ TOPIC = {'Pedestrian': 'T03', 'Overtake': 'T07'}
 
 def save_index(family, entries):
     """Write routes/index.json with `entries` as `family`'s routes, keeping the
-    other families' (make_turn_routes.py writes its own)."""
+    other families' (make_topic_routes.py writes its own)."""
     path = os.path.join(ROUTES, 'index.json')
     kept = []
     if os.path.exists(path):

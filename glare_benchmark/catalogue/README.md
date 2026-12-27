@@ -9,7 +9,7 @@ year, is the same test.
 
 1. **Make drafts** on the GPU machine, from `../custom_scenarios`:
    ```bash
-   python make_turn_routes.py          # T01: left turns onto a crosswalk
+   python make_topic_routes.py T01 T04 # any of T01, T02, T04–T12 and T14
    ```
    ```bash
    python make_side_road_routes.py     # T13: a car pulls out of a side road (71xxx–73xxx)
@@ -24,7 +24,7 @@ year, is the same test.
    are regenerated.
 2. **Watch a draft** with the NPC driver, from `../bench2drive_scenarios`:
    ```bash
-   python run.py run 99001 --glare 1 --glare-size 2 --headlights scene
+   python batch.py run ~/glare_runs/night1 --family t01,t04
    ```
 3. **Keep it** if it is good:
    ```bash
@@ -77,9 +77,8 @@ runs by its id.
 
 ## Topics
 
-`python catalogue.py topics` lists them. Built so far: T01 (crosswalk during
-a left turn, `GlareTurnCrosswalk`), T03 (pedestrian steps out mid-block,
-`GlarePedestrianPopOut`), T07 (overtake into the ego's lane,
-`GlareOncomingOvertake`), T13 (car pulls out of a side road,
-`GlareSideRoadPullOut`) and T15 (pedestrian waiting on the centre line,
-`GlarePedestrianPopOut` with `source="centre"`). The others are planned.
+`python catalogue.py topics` lists them. All 15 are coded. T03 (pedestrian
+steps out mid-block), T13 (car pulls out of a side road) and T15 (pedestrian
+waiting on the centre line) have been run and have scenarios here. The other
+twelve have only been tested on stand-ins for CARLA:
+`../custom_scenarios/README.md` says how each works.

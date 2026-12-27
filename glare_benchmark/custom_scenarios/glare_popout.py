@@ -54,15 +54,6 @@ GlareOncomingOvertake
     headlamp, narrow, easily lost beside the lead's lamps), with its lights on
     or off.
 
-GlareTurnCrosswalk
-    Topic T01 of the catalogue: the ego turns left at a junction and a
-    pedestrian crosses the road it turns into, on the crosswalk. A lit car
-    waits just behind that crosswalk in the road's inbound lane, facing the
-    ego, so as the ego comes out of the turn the pedestrian walks out right in
-    front of its headlamps. By day (run.py --sun) the sun is placed along the
-    road the ego turns into, so the same crossing is under the sun.
-    custom_scenarios/make_turn_routes.py finds the junctions.
-
 GlareSideRoadPullOut
     Topic T13 of the catalogue: the ego drives straight on through a junction it
     has priority at, toward a low sun (run.py --sun). A car pulls out of a side road
@@ -72,6 +63,8 @@ GlareSideRoadPullOut
     than their glare, and it blocks the lamps behind it. (glare_car="on" adds a
     stopped oncoming car by the side road, but its body hides more than its lamps.)
     custom_scenarios/make_side_road_routes.py finds the junctions.
+
+The other topics are in glare_topics.py.
 
 The oncoming cars drive a fixed plan with their own headlights on (low or
 high beams), so they glare under any --headlights mode, and the role name
@@ -94,6 +87,7 @@ run, so Bench2Drive's own files stay unedited.
 import json
 import math
 import os
+import sys
 
 import carla
 import py_trees
@@ -116,6 +110,9 @@ from srunner.tools.background_manager import (ChangeOppositeBehavior,
                                              ChangeRoadBehavior,
                                              HandleJunctionScenario,
                                              LeaveSpaceInFront)
+
+sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))      # our own modules beside this file
+from tracks import along, path_through                               # noqa: E402
 
 BEAMS = {
     'low': carla.VehicleLightState.Position | carla.VehicleLightState.LowBeam,
@@ -151,16 +148,6 @@ def get_value_parameter(config, name, p_type, default):
     if name in config.other_parameters:
         return p_type(config.other_parameters[name]['value'])
     return default
-
-
-def along(wp, dist):
-    """The waypoint `dist` metres further along wp's lane (behind it if negative)."""
-    if abs(dist) < 0.01:
-        return wp
-    found = wp.next(dist) if dist > 0 else wp.previous(-dist)
-    if not found:
-        raise ValueError('lane ends within %.0f m of %s' % (abs(dist), wp.transform.location))
-    return found[0]
 
 
 def lane_plan(wp, length, step=2.0):
@@ -214,6 +201,21 @@ def oncoming_lanes(wp):
         lanes.append(right)
         right = right.get_right_lane()
     return lanes, median
+
+
+def walker_model(kind, loc):
+    """The walker blueprint for `kind`: 'adult' or 'child' (one picked by the spot, so every
+    run of a draft gets the same person), '*' or 'any', or a blueprint id."""
+    if kind in ('*', 'any'):
+        return 'walker.pedestrian.*'
+    if kind.startswith('walker.'):
+        return kind
+    library = CarlaDataProvider.get_world().get_blueprint_library().filter('walker.pedestrian.*')
+    fits = sorted(bp.id for bp in library
+                  if bp.has_attribute('age') and bp.get_attribute('age').as_str() == kind)
+    if not fits:
+        return 'walker.pedestrian.*'
+    return fits[int(abs(loc.x) + abs(loc.y)) % len(fits)]
 
 
 def motorcycle_model():
@@ -578,7 +580,7 @@ class OncomingOvertaker(AtomicBehavior):
     CHANGE_M = 10.0      # metres travelled while changing lane
 
     def __init__(self, actor, lead, ego, s_of, pull_out_gap, swing_dist, pass_speed, return_gap,
-                 lights, pull_back='lead', name='OncomingOvertaker'):
+                 lights, pull_back='lead', overtakes=True, name='OncomingOvertaker'):
         super().__init__(name, actor)
         self._lead = lead
         self._ego = ego
@@ -589,6 +591,8 @@ class OncomingOvertaker(AtomicBehavior):
         self._return_gap = return_gap
         self._lights = lights
         self._pull_back = pull_back
+        self._overtakes = overtakes          # False: a control, it stays behind the lead
+        self._critical = False
         self._map = CarlaDataProvider.get_map()
         self._phase = 'approach'
         self._planner = None
@@ -600,6 +604,19 @@ class OncomingOvertaker(AtomicBehavior):
 
     def _here(self):
         return self._map.get_waypoint(CarlaDataProvider.get_location(self._actor))
+
+    def _swing_at(self, lead_speed, lengths):
+        """How far from the ego it pulls out. With swing_dist 0: halfway between too close even for an
+        ego that brakes at once (a second to react, then 5 m/s^2) and far enough for one that never
+        does, so what the ego sees decides."""
+        if self._swing_dist > 0:
+            return self._swing_dist
+        ego = max(CarlaDataProvider.get_velocity(self._ego), 3.0)
+        # In the ego's lane until past the lead and back in its own.
+        seconds = ((self._pull_out_gap + 2.0 * lengths + self._return_gap)
+                   / max(self._pass_speed - lead_speed, 1.0) + self.CHANGE_M / self._pass_speed)
+        unaware, braking = ego * seconds, ego + ego * ego / 10.0
+        return self._pass_speed * seconds + (unaware + min(braking, unaware)) / 2.0 + lengths
 
     def _change_lane(self, into_ego_lane, length=120.0):
         """Plan from here into the other lane, then `length` m along it in this car's direction."""
@@ -635,8 +652,10 @@ class OncomingOvertaker(AtomicBehavior):
         if self._phase == 'approach':
             gap = -ahead - lengths                  # bumper to bumper, behind the lead
             ego_dist = loc.distance(ego_loc)
-            if ego_dist <= self._swing_dist:
+            swing_dist = self._swing_at(lead_speed, lengths)
+            if self._overtakes and ego_dist <= swing_dist:
                 self._phase = 'pass'
+                log_event('hazard_start', ego_gap_m=round(ego_dist, 1))
                 # Head-on, the plan must reach past the ego: a planner stops where its plan ends.
                 length = ego_dist + 60.0 if self._pull_back == 'ego' else 120.0
                 self._change_lane(into_ego_lane=True, length=max(length, 120.0))
@@ -648,7 +667,7 @@ class OncomingOvertaker(AtomicBehavior):
                 # A standing ego is assumed to pull away; the next ticks correct for it.
                 closing = (max(CarlaDataProvider.get_velocity(self._ego), 4.0)
                            + max(CarlaDataProvider.get_velocity(self._actor), lead_speed))
-                seconds = max(ego_dist - self._swing_dist, 1.0) / closing
+                seconds = max(ego_dist - swing_dist, 1.0) / closing
                 if gap > self._pull_out_gap:
                     speed = min(max(lead_speed + (gap - self._pull_out_gap) / seconds, lead_speed),
                                 self._pass_speed)
@@ -657,6 +676,11 @@ class OncomingOvertaker(AtomicBehavior):
         elif self._phase == 'pass':
             speed = self._pass_speed
             past_ego = self._s_of(loc) < self._s_of(ego_loc)
+            closing = CarlaDataProvider.get_velocity(self._actor) + CarlaDataProvider.get_velocity(self._ego)
+            if not self._critical and loc.distance(ego_loc) <= 1.5 * closing:      # 1.5 s to impact
+                self._critical = True
+                log_event('hazard_critical', ego_gap_m=round(loc.distance(ego_loc), 1),
+                          ego_speed_ms=round(CarlaDataProvider.get_velocity(self._ego), 1))
             past_lead = self._pull_back == 'lead' and ahead - lengths >= self._return_gap
             if past_lead or past_ego:
                 self._phase = 'back'
@@ -973,19 +997,7 @@ class GlarePedestrianPopOut(_GlareScenario):
         raise ValueError('could not place a roadside object near s=%.0f m' % self._cross_at)
 
     def _walker_model(self):
-        """The walker blueprint: an adult or child one picked by the spot, so every
-        run of a draft gets the same person."""
-        if self._walker in ('*', 'any'):
-            return 'walker.pedestrian.*'
-        if self._walker.startswith('walker.'):
-            return self._walker
-        library = CarlaDataProvider.get_world().get_blueprint_library().filter('walker.pedestrian.*')
-        fits = sorted(bp.id for bp in library
-                      if bp.has_attribute('age') and bp.get_attribute('age').as_str() == self._walker)
-        if not fits:
-            return 'walker.pedestrian.*'
-        loc = self._meet_wp.transform.location
-        return fits[int(abs(loc.x) + abs(loc.y)) % len(fits)]
+        return walker_model(self._walker, self._meet_wp.transform.location)
 
     def _initialize_actors(self, config):
         if self._source == 'prop' and self._kind != 'none':
@@ -1189,13 +1201,16 @@ class GlareOncomingOvertake(_GlareScenario):
         lead_speed    the lead car's speed, m/s (5)
         catch_gap     the overtaker's starting gap behind the lead, m (25)
         pull_out_gap  its gap behind the lead when it pulls out, m (5)
-        swing_dist    the ego's distance to the overtaker at that moment, m (75)
+        swing_dist    the ego's distance to the overtaker at that moment, m (75); 0: worked out from
+                      the speeds, so that an ego that brakes in time is not hit
         pass_speed    the overtaker's top speed, m/s (15)
         return_gap    how far past the lead it pulls back in, m (3)
         pull_back     'lead': once past the lead; 'ego': only once past the ego, head-on (lead)
         follower      the overtaker: 'car' or 'motorcycle' (car)
         follower_lights  the overtaker's headlights, 'on' or 'off' (on); off, it does not glare
-        street_lights 'on' (the leaderboard's default) or 'off' along the stretch (on)
+        hazard        'yes'; 'stay': the second car stays behind the lead; 'none': only the lead
+                      comes (controls) (yes)
+        street_lights 'on' (the leaderboard's default), 'dim' or 'off' along the stretch (on)
         beams         the lit cars' 'low' or 'high' beams (low)
 
     The overtaker has HAZARD_ROLE, so the glare agent labels how hidden it is.
@@ -1215,8 +1230,10 @@ class GlareOncomingOvertake(_GlareScenario):
         self._pull_back = get_value_parameter(config, 'pull_back', str, 'lead')
         self._follower = get_value_parameter(config, 'follower', str, 'car')
         self._follower_lights = get_value_parameter(config, 'follower_lights', str, 'on')
+        self._hazard = get_value_parameter(config, 'hazard', str, 'yes')
         for name, value, allowed in (('pull_back', self._pull_back, ('lead', 'ego')),
                                      ('follower', self._follower, ('car', 'motorcycle')),
+                                     ('hazard', self._hazard, ('yes', 'stay', 'none')),
                                      ('follower_lights', self._follower_lights, ('on', 'off'))):
             if value not in allowed:
                 raise ValueError('%r must be %s, not %r' % (name, ' or '.join(map(repr, allowed)), value))
@@ -1228,11 +1245,15 @@ class GlareOncomingOvertake(_GlareScenario):
             raise ValueError('the overtakes need a road with one lane each way and no median '
                              '(make_routes.py only writes them there)')
         self._lead, self._lead_s = self._spawn_car(self._lead_ahead, CAR_MODEL)
+        self.other_actors.append(self._lead)
+        self._overtaker = None
+        if self._hazard == 'none':
+            return
         behind = self._lead_s + self._catch_gap + 2 * self._lead.bounding_box.extent.x
         model = motorcycle_model() if self._follower == 'motorcycle' else CAR_MODEL
         self._overtaker_lights = self._lights if self._follower_lights == 'on' else carla.VehicleLightState.NONE
         self._overtaker, _ = self._spawn_car(behind, model, HAZARD_ROLE, self._overtaker_lights)
-        self.other_actors += [self._lead, self._overtaker]
+        self.other_actors.append(self._overtaker)
 
     def _create_behavior(self):
         ego = self.ego_vehicles[0]
@@ -1242,22 +1263,28 @@ class GlareOncomingOvertake(_GlareScenario):
             # No background car ahead of the ego in its lane: the hazard must meet the ego.
             root.add_child(ChangeRoadBehavior(num_front_vehicles=0))
             root.add_child(ChangeOppositeBehavior(active=False))
+        root.add_child(LogEvent('hazard_ready'))
 
         main = py_trees.composites.Parallel(policy=py_trees.common.ParallelPolicy.SUCCESS_ON_ONE,
                                             name='OvertakeOutOfGlare')
         main.add_child(OncomingCar(self._lead, self._car_plan(self._lead_s), self._lead_speed, self._lights))
-        main.add_child(OncomingOvertaker(self._overtaker, self._lead, ego, self._s, self._pull_out_gap,
-                                         self._swing_dist, self._pass_speed, self._return_gap,
-                                         self._overtaker_lights, self._pull_back))
-        main.add_child(DriveDistance(ego, self._distance + 30.0))     # ends once the ego is past M
+        if self._overtaker is not None:
+            main.add_child(OncomingOvertaker(self._overtaker, self._lead, ego, self._s, self._pull_out_gap,
+                                             self._swing_dist, self._pass_speed, self._return_gap,
+                                             self._overtaker_lights, self._pull_back, self._hazard == 'yes'))
+        past = py_trees.composites.Sequence(name='EgoPast')           # ends once the ego is past M
+        past.add_child(DriveDistance(ego, self._distance + 30.0))
+        if self._hazard != 'yes':
+            past.add_child(LogEvent('hazard_stayed'))
+        main.add_child(past)
         self._add_street_lights(main)
         root.add_child(main)
 
         if self.route_mode:
             root.add_child(ChangeOppositeBehavior(active=True))
             root.add_child(ChangeRoadBehavior(num_front_vehicles=BA_FRONT_VEHICLES))
-        root.add_child(ActorDestroy(self._lead))
-        root.add_child(ActorDestroy(self._overtaker))
+        for car in self.other_actors:
+            root.add_child(ActorDestroy(car))
         return root
 
 
@@ -1274,207 +1301,12 @@ class HoldStill(AtomicBehavior):
         return py_trees.common.Status.RUNNING
 
 
-class CrossWhenEgoNear(AtomicBehavior):
-    """A walker standing at the kerb walks `distance` m along its heading at `speed` m/s
-    once the ego is within `release_dist` m of it, then stops and succeeds."""
-
-    def __init__(self, actor, ego, release_dist, distance, speed, state_fn, name='CrossWhenEgoNear'):
-        super().__init__(name, actor)
-        self._ego = ego
-        self._release_dist = release_dist
-        self._distance = distance
-        self._speed = speed
-        self._state_fn = state_fn
-        self._origin = self._direction = None
-
-    def initialise(self):
-        self._origin = None
-        fwd = CarlaDataProvider.get_transform(self._actor).get_forward_vector()
-        self._direction = carla.Vector3D(fwd.x, fwd.y, 0.0)
-        super().initialise()
-
-    def update(self):
-        location = CarlaDataProvider.get_location(self._actor)
-        if self._origin is None:
-            if location.distance(CarlaDataProvider.get_location(self._ego)) > self._release_dist:
-                return py_trees.common.Status.RUNNING
-            self._origin = location
-            log_event('crosswalk_walk', **self._state_fn())
-        if location.distance(self._origin) >= self._distance:
-            self._actor.apply_control(carla.WalkerControl(direction=self._direction, speed=0.0))
-            return py_trees.common.Status.SUCCESS
-        self._actor.apply_control(carla.WalkerControl(direction=self._direction, speed=self._speed))
-        return py_trees.common.Status.RUNNING
-
-
-def path_through(start_wp, exit_wp, step=1.0, limit=60.0):
-    """The waypoints, `step` metres apart, from start_wp (on a road into a junction) through
-    the junction to the first one on exit_wp's lane, taking the right branch where lanes fork."""
-    ends = [[start_wp]]
-    while ends:
-        path = ends.pop()
-        wp = path[-1]
-        if not wp.is_junction and (wp.road_id, wp.lane_id) == (exit_wp.road_id, exit_wp.lane_id):
-            return path
-        left_it = len(path) > 1 and path[-2].is_junction and not wp.is_junction
-        if not left_it and len(path) * step < limit:
-            ends += [path + [found] for found in wp.next(step)]
-    raise ValueError('no lane from %s through the junction to %s'
-                     % (start_wp.transform.location, exit_wp.transform.location))
-
-
 def point_parameter(config, name):
     """A route-file position like <exit_point x="1" y="2" z="0"/>, as a carla.Location."""
     if name not in config.other_parameters:
         raise ValueError("the route file needs <%s x= y= z=/> (its route generator writes it)" % name)
     p = config.other_parameters[name]
     return carla.Location(x=float(p['x']), y=float(p['y']), z=float(p.get('z', 0.0)))
-
-
-class GlareTurnCrosswalk(BasicScenario):
-    """The ego turns left; a pedestrian crosses the road it turns into, out of a waiting car's headlights.
-
-    Parameters (route file; exit_point is required, the rest optional):
-        exit_point    where the road the ego turns into starts, past the junction
-        crossing_s    how far into that road the crosswalk's centre is, m (4)
-        side          'far': the pedestrian sets off from the far kerb, in front of the
-                      waiting car; 'near': from the kerb on the ego's side (far)
-        walker        the pedestrian's blueprint, fixed so every run looks the same
-                      (walker.pedestrian.0001)
-        speed         walking speed, m/s (1.6)
-        release_dist  the ego's distance to the pedestrian when they set off, m (18)
-        glare_car     'on': a lit car waits behind the crosswalk, facing the ego; 'off': none (on)
-        car_gap       its front bumper's gap behind the crosswalk, m (2)
-        street_lights 'on' (the leaderboard's default) or 'off' around the junction (on)
-        beams         the waiting car's 'low' or 'high' beams (low)
-
-    The event crosswalk_walk marks the moment the pedestrian sets off.
-    """
-
-    CROSSWALK_HALF_M = 2.0     # half a crosswalk's width
-    KERB_M = 1.0               # how far past the lane edge the pedestrian waits
-
-    def __init__(self, world, ego_vehicles, config, randomize=False, debug_mode=False,
-                 criteria_enable=True, timeout=90):
-        self._map = CarlaDataProvider.get_map()
-        exit_wp = self._map.get_waypoint(point_parameter(config, 'exit_point'))
-        self._cross_wp = along(exit_wp, get_value_parameter(config, 'crossing_s', float, 4.0))
-        self._inbound_wp = oncoming_lane(self._cross_wp)
-        self._side = get_value_parameter(config, 'side', str, 'far')
-        self._walker_model = get_value_parameter(config, 'walker', str, 'walker.pedestrian.0001')
-        self._speed = get_value_parameter(config, 'speed', float, 1.6)
-        self._release_dist = get_value_parameter(config, 'release_dist', float, 18.0)
-        self._glare_car = get_value_parameter(config, 'glare_car', str, 'on')
-        self._car_gap = get_value_parameter(config, 'car_gap', float, 2.0)
-        self._street_lights = get_value_parameter(config, 'street_lights', str, 'on')
-        beams = get_value_parameter(config, 'beams', str, 'low')
-        for name, value, allowed in (('side', self._side, ('far', 'near')),
-                                     ('glare_car', self._glare_car, ('on', 'off')),
-                                     ('street_lights', self._street_lights, ('on', 'off')),
-                                     ('beams', beams, tuple(BEAMS))):
-            if value not in allowed:
-                raise ValueError('%r must be %s, not %r' % (name, ' or '.join(map(repr, allowed)), value))
-        self._lights = BEAMS[beams]
-        self._car = None
-        self.timeout = timeout
-        super().__init__('GlareTurnCrosswalk', ego_vehicles, config, world, debug_mode,
-                         criteria_enable=criteria_enable)
-
-    def _start(self):
-        """Where the pedestrian waits, facing across the road, and how far they walk."""
-        lane = self._cross_wp.transform
-        right = lane.get_right_vector()               # from the inbound lane toward the ego's lane
-        half_out, inbound = self._cross_wp.lane_width / 2.0, self._inbound_wp.lane_width
-        far = half_out + inbound + self.KERB_M        # lane centre to the far kerb
-        near = half_out + self.KERB_M                 # lane centre to the near kerb
-        if self._side == 'far':
-            offset, sign = -far, 1.0
-        else:
-            offset, sign = near, -1.0
-        location = carla.Location(x=lane.location.x + right.x * offset, y=lane.location.y + right.y * offset,
-                                  z=lane.location.z + 1.0)
-        yaw = math.degrees(math.atan2(sign * right.y, sign * right.x))
-        return carla.Transform(location, carla.Rotation(yaw=yaw)), far + near
-
-    def _initialize_actors(self, config):
-        if self._glare_car == 'on':
-            # Its lane runs into the junction, so behind the crosswalk is further back along it.
-            for shift in (0.0, 2.0, 4.0):
-                wp = along(self._inbound_wp, -(self.CROSSWALK_HALF_M + self._car_gap + 2.5 + shift))
-                self._car = CarlaDataProvider.request_new_actor(CAR_MODEL, wp.transform, rolename=ROLE)
-                if self._car is not None:
-                    break
-            if self._car is None:
-                raise ValueError('could not spawn the waiting car behind the crosswalk at %s'
-                                 % self._cross_wp.transform.location)
-            self._car.set_light_state(carla.VehicleLightState(self._lights))
-            self.other_actors.append(self._car)
-
-        self._walk_start, self._walk_dist = self._start()
-        # CARLA scenario_runner's fix for walkers on large maps (MIT;
-        # DynamicObjectCrossing._replace_walker): spawn it
-        # under the ego and keep it there until it is placed at the kerb.
-        hidden = self.ego_vehicles[0].get_transform()
-        hidden.location.z -= 50
-        self._walker = CarlaDataProvider.request_new_actor(self._walker_model, hidden, rolename=ROLE)
-        if self._walker is None:
-            raise ValueError("couldn't spawn %s" % self._walker_model)
-        self._walker.set_simulate_physics(False)
-        self.other_actors.append(self._walker)
-
-    def _state(self):
-        ego = CarlaDataProvider.get_location(self.ego_vehicles[0])
-        state = {'walker_to_ego_m': round(CarlaDataProvider.get_location(self._walker).distance(ego), 1),
-                 'ego_speed_ms': round(CarlaDataProvider.get_velocity(self.ego_vehicles[0]), 1)}
-        if self._car is not None:
-            state['car_to_ego_m'] = round(CarlaDataProvider.get_location(self._car).distance(ego), 1)
-        return state
-
-    def _create_behavior(self):
-        ego = self.ego_vehicles[0]
-        root = py_trees.composites.Sequence(name='GlareTurnCrosswalk')
-        if self.route_mode:
-            root.add_child(ChangeRoadBehavior(num_front_vehicles=0))
-            root.add_child(ChangeOppositeBehavior(active=False))
-
-        main = py_trees.composites.Parallel(policy=py_trees.common.ParallelPolicy.SUCCESS_ON_ONE,
-                                            name='CrosswalkOutOfGlare')
-        if self._car is not None:
-            main.add_child(HoldStill(self._car, self._lights))
-        if self._street_lights == 'off':
-            main.add_child(StreetLightsOff(self._cross_wp.transform.location, 80.0))
-
-        walk = py_trees.composites.Sequence(name='Pedestrian')
-        if self.route_mode:
-            wait = py_trees.composites.Parallel(policy=py_trees.common.ParallelPolicy.SUCCESS_ON_ONE,
-                                                name='WaitAtKerb')
-            wait.add_child(MovePedestrianWithEgo(ego, self._walker, 100))
-            wait.add_child(InTriggerDistanceToLocation(ego, self._walk_start.location, 50.0))
-            walk.add_child(wait)
-        walk.add_child(PlaceBehindCar(self._walker, ego, lambda _: self._walk_start))
-        walk.add_child(LogEvent('crosswalk_placed', self._state))
-        walk.add_child(CrossWhenEgoNear(self._walker, ego, self._release_dist, self._walk_dist, self._speed,
-                                        self._state))
-        walk.add_child(LogEvent('crosswalk_clear', self._state))
-        walk.add_child(DriveDistance(ego, 30.0))
-        main.add_child(walk)
-        root.add_child(main)
-
-        if self.route_mode:
-            root.add_child(ChangeOppositeBehavior(active=True))
-            root.add_child(ChangeRoadBehavior(num_front_vehicles=BA_FRONT_VEHICLES))
-        root.add_child(ActorDestroy(self._walker))
-        if self._car is not None:
-            root.add_child(ActorDestroy(self._car))
-        return root
-
-    def _create_test_criteria(self):
-        if self.route_mode:
-            return []
-        return [CollisionTest(self.ego_vehicles[0])]
-
-    def __del__(self):
-        self.remove_all_actors()
 
 
 class PullOut(AtomicBehavior):

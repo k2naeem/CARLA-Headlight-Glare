@@ -38,7 +38,7 @@ import xml.etree.ElementTree as ET
 from make_routes import (AFTER_M, CONDITIONS, DURATION_S, LEAD_IN_M, NIGHT, ROUTES, approach_for, carla_api,
                          durations, estimate_s, extend_back, extend_forward, heading, load_map,
                          oncoming_if_two_way, position, save_index, spread, used_places, walk)
-from make_turn_routes import LEFT_TURN_DEG, leave_junction, turn_of
+from junction_roads import LEFT_TURN_DEG, has_signal, leave_junction, turn_of
 
 FAMILY = 'side_road'
 TOPIC = 'T13'
@@ -55,7 +55,9 @@ VARIANTS = {
 CONTROLS = ('SideRoadStays', 'SideRoadNobody')
 # By spot, in turn. Each cycle has its own length, so they combine differently.
 MIX = ('dry', 'dry', 'wet', 'dry')
-SUN_LEFT = (3, 0, 6)                  # degrees the sun is left of the road ahead
+# Degrees the sun is left of the road ahead: over the car, which the ego sees 11 to 15 degrees to
+# its left all the while it pulls out. Nearer the road (3, 0 and 6 before) left it in view.
+SUN_LEFT = (14, 11, 13)
 CARS = (('vehicle.audi.tt', '60,60,65'), ('vehicle.lincoln.mkz_2017', '150,150,155'),
         ('vehicle.nissan.micra', '25,30,45'), ('vehicle.mercedes.coupe', '120,20,20'))
 SPEEDS = (4.0, 3.5, 4.5)              # m/s while turning
@@ -65,13 +67,6 @@ MAX_BEND_DEG = 10.0                   # and its road before the junction
 MAX_MEDIAN_M = 4.0                    # wider, and the car has too far to cross
 SIDE_ROAD_M = 12.0                    # side road needed for the waiting car
 MIN_SPACING_M = 250.0
-# OpenDRIVE signal types: traffic light, give way, stop.
-SIGNALS = ('1000001', '205', '206')
-
-
-def has_signal(wp, length):
-    """True if a light, stop or give-way sign applies to wp's lane within `length` m ahead."""
-    return any(lm.type in SIGNALS for lm in wp.get_landmarks(length))
 
 
 def side_lanes(junction_lanes, entry, exit_wp):
