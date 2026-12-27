@@ -29,6 +29,7 @@ import collections
 import math
 import os
 import shutil
+import traceback
 import xml.etree.ElementTree as ET
 
 from junction_roads import (LEFT_TURN_DEG, LIGHT, RIGHT_TURN_DEG, Crosswalks, clear_road, has_signal, is_edge_lane,
@@ -61,20 +62,16 @@ BICYCLES = ('vehicle.diamondback.century', 'vehicle.gazelle.omafiets', 'vehicle.
 
 
 # --- places ------------------------------------------------------------------------
-# Each finder yields places as dicts: trigger (where the scenario starts), way (waypoints of the
+# Each finder returns every place that fits, as dicts: trigger (where the scenario starts), way (waypoints of the
 # route from there on), meet, points (route-file points), params, and what the index records.
 
 def straight(carla, town_map, count, taken, why, lanes=(1,), before=90.0, sidewalk=None, overtake=False):
     """Straight two-way stretches, as make_routes.py finds them. sidewalk False: those without one first."""
-    found = straight_spots(carla, town_map, count * (6 if sidewalk is False or overtake else 1), why=why, lanes=lanes,
+    found = straight_spots(carla, town_map, count * (6 if sidewalk is False or overtake else 2), why=why, lanes=lanes,
                            straight_before=before, taken=taken)
-    if overtake:
-        found = [s for s in found if s['overtake_ok']]
-    if sidewalk is False:
-        found.sort(key=lambda s: s['sidewalk'])
-    for s in found[:count]:
-        yield dict(meet=s['meet'], way=[s['meet'], s['straight_end'], s['end']], points={}, params={},
-                   lanes=s['lanes'], median=s['median'], sidewalk=s['sidewalk'])
+    return [dict(meet=s['meet'], way=[s['meet'], s['straight_end'], s['end']], points={}, params={}, lanes=s['lanes'],
+                 median=s['median'], sidewalk=s['sidewalk'], better=sidewalk is None or s['sidewalk'] == sidewalk)
+            for s in found if s['overtake_ok'] or not overtake]
 
 
 def moves(carla, town_map):
@@ -92,8 +89,41 @@ def yaw_of(wp):
     return wp.transform.rotation.yaw
 
 
-def farthest_first(places, count, taken, why):
-    """`count` of the places, spread out: each next one is the farthest from all picked and `taken`."""
+def mouths(start, end):
+    """(entry, exit) of a way through a junction: its lanes a metre outside it, so that looking either
+    up again from its written position can't land inside. (None, None) if a lane forks or ends there."""
+    entry, exit_wp = leave_junction(start, False), leave_junction(end, True)
+    if entry is None or exit_wp is None:
+        return None, None
+    before, after = entry.previous(1.0), exit_wp.next(1.0)
+    if len(before) != 1 or len(after) != 1 or before[0].is_junction or after[0].is_junction:
+        return None, None
+    return before[0], after[0]
+
+
+def way(entry, exit_wp):
+    """The Track through a junction, or None if it is too big for path_through (60 m)."""
+    try:
+        return Track.of(path_through(entry, exit_wp))
+    except ValueError:
+        return None
+
+
+def sidewalk_beside(carla, wp):
+    """True if a sidewalk runs along wp's side of the road, past any shoulder, parking or bike lane."""
+    lane = wp
+    for _ in range(5):
+        lane = lane.get_right_lane()
+        if lane is None:
+            return False
+        if lane.lane_type == carla.LaneType.Sidewalk:
+            return True
+    return False
+
+
+def farthest_first(places, count, taken, why, usable):
+    """`count` of the places, spread out: each next one is the farthest from all picked and `taken`.
+    One that usable() can't work with is passed over."""
     places.sort(key=lambda p: (round(p['meet'].transform.location.x), round(p['meet'].transform.location.y)))
     used, picked = list(taken), []
 
@@ -106,8 +136,11 @@ def farthest_first(places, count, taken, why):
             best = max(pool, key=room)
             if room(best) < MIN_SPACING_M:
                 break
-            picked.append(best)
             pool.remove(best)
+            if not usable(best):
+                why['the lanes around it are too short or irregular'] += 1
+                continue
+            picked.append(best)
             used.append((best['meet'].transform.location.x, best['meet'].transform.location.y))
     why['fits, but not picked (--count reached, or too close to another)'] += len(places) - len(picked)
     return picked
@@ -127,14 +160,16 @@ def ego_ends(entry, exit_wp, before, why):
 
 
 def turns(carla, town_map, count, taken, why, right=False):
-    """Turns onto a road with a crosswalk at its mouth (or, failing that, without)."""
+    """Turns onto a two-way road, those with a crosswalk at its mouth or a sidewalk first. Large
+    maps may paint crosswalks that their OpenDRIVE file doesn't have; people then cross 4 m in."""
     crosswalks, places = Crosswalks(town_map), []
+    why['crosswalk corners on this map'] = crosswalks.corners
     low, high = RIGHT_TURN_DEG if right else LEFT_TURN_DEG
     for jid, start, end, _ in moves(carla, town_map):
         if not low <= turn_of(yaw_of(start), yaw_of(end)) <= high:
             continue
         why['turns'] += 1
-        entry, exit_wp = leave_junction(start, False), leave_junction(end, True)
+        entry, exit_wp = mouths(start, end)
         if entry is None or exit_wp is None:
             why['the lane forks'] += 1
             continue
@@ -155,15 +190,18 @@ def turns(carla, town_map, count, taken, why, right=False):
         ends = ego_ends(entry, exit_wp, 50.0, why)
         if ends is None:
             continue
-        s = crosswalks.at_mouth(exit_wp)
+        if way(entry, exit_wp) is None:
+            why['the junction is more than 60 m across'] += 1
+            continue
+        s, sidewalk = crosswalks.at_mouth(exit_wp), sidewalk_beside(carla, exit_wp)
         lit = has_signal(ends[0], 60.0, (LIGHT,))
         places.append(dict(meet=exit_wp, trigger=ends[0], way=[entry, exit_wp, ends[1]],
                            points={'entry_point': entry, 'exit_point': exit_wp},
                            params={'crossing_s': round(max(s if s is not None else 4.0, 1.0), 1),
                                    'signals': 'yes' if lit else 'no'},
-                           better=s is not None, crosswalk=s is not None, junction=jid, signalised=lit,
+                           better=s is not None or sidewalk, crosswalk=s is not None, sidewalk=sidewalk, junction=jid, signalised=lit,
                            lanes=own, median=round(crossed[1], 1), entry=entry, exit=exit_wp))
-    return farthest_first(places, count, taken, why)
+    return places
 
 
 def crossings(carla, town_map, count, taken, why, light=False, run_up=16.0, before=75.0, from_left=False):
@@ -175,7 +213,7 @@ def crossings(carla, town_map, count, taken, why, light=False, run_up=16.0, befo
         if abs(turn_of(yaw_of(start), yaw_of(end))) > 8.0:
             continue
         why['ways straight on'] += 1
-        entry, exit_wp = leave_junction(start, False), leave_junction(end, True)
+        entry, exit_wp = mouths(start, end)
         if entry is None or exit_wp is None or (entry.road_id, entry.lane_id) in tried:
             continue
         tried.add((entry.road_id, entry.lane_id))
@@ -193,17 +231,20 @@ def crossings(carla, town_map, count, taken, why, light=False, run_up=16.0, befo
         if light != has_signal(ends[0], before + 10.0, (LIGHT,) if light else ('1000001', '205', '206')):
             why['no traffic light' if light else 'a light, stop or give-way sign'] += 1
             continue
-        ego = Track.of(path_through(entry, exit_wp))
+        ego = way(entry, exit_wp)
+        if ego is None:
+            why['the junction is more than 60 m across'] += 1
+            continue
         for a, b in lanes:
             across = turn_of(yaw_of(entry), yaw_of(a))
             if (not 60.0 <= abs(across) <= 120.0 or abs(turn_of(yaw_of(a), yaw_of(b))) > 12.0
                     or from_left and across < 0):
                 continue
-            side, far = leave_junction(a, False), leave_junction(b, True)
+            side, far = mouths(a, b)
             if side is None or far is None or clear_road(side, run_up, False) is None or clear_road(far, 12.0, True) is None:
                 continue
-            crossing = ego.crossing(Track.of(path_through(side, far)))
-            if crossing is None:
+            other = way(side, far)
+            if other is None or ego.crossing(other) is None:
                 continue
             places.append(dict(meet=entry, trigger=ends[0], way=[entry, exit_wp, ends[1]],
                                points={'entry_point': entry, 'exit_point': exit_wp, 'side_point': side, 'across_point': far},
@@ -212,7 +253,7 @@ def crossings(carla, town_map, count, taken, why, light=False, run_up=16.0, befo
             break
         else:
             why['no road crosses it straight, clear for %.0f m' % run_up] += 1
-    return farthest_first(places, count, taken, why)
+    return places
 
 
 def left_across(carla, town_map, count, taken, why):
@@ -222,21 +263,25 @@ def left_across(carla, town_map, count, taken, why):
         if not LEFT_TURN_DEG[0] <= turn_of(yaw_of(start), yaw_of(end)) <= LEFT_TURN_DEG[1]:
             continue
         why['left turns'] += 1
-        entry, exit_wp = leave_junction(start, False), leave_junction(end, True)
+        entry, exit_wp = mouths(start, end)
         if entry is None or exit_wp is None or not is_edge_lane(carla, entry, left=True):
             why['the lane forks, or not the left lane'] += 1
             continue
         ends = ego_ends(entry, exit_wp, 60.0, why)
         if ends is None:
             continue
-        ego = Track.of(path_through(entry, exit_wp))
+        ego = way(entry, exit_wp)
+        if ego is None:
+            why['the junction is more than 60 m across'] += 1
+            continue
         for a, b in lanes:
             if abs(abs(turn_of(yaw_of(entry), yaw_of(a))) - 180.0) > 15.0 or abs(turn_of(yaw_of(a), yaw_of(b))) > 10.0:
                 continue
-            onc, on = leave_junction(a, False), leave_junction(b, True)
+            onc, on = mouths(a, b)
             if onc is None or on is None or clear_road(onc, 80.0, False) is None or clear_road(on, 20.0, True) is None:
                 continue
-            if ego.crossing(Track.of(path_through(onc, on))) is None:
+            other = way(onc, on)
+            if other is None or ego.crossing(other) is None:
                 continue
             lit = has_signal(ends[0], 70.0, (LIGHT,))
             places.append(dict(meet=entry, trigger=ends[0], way=[entry, exit_wp, ends[1]],
@@ -246,7 +291,7 @@ def left_across(carla, town_map, count, taken, why):
             break
         else:
             why['no oncoming lane straight through, clear for 80 m'] += 1
-    return farthest_first(places, count, taken, why)
+    return places
 
 
 def right_bends(carla, town_map, count, taken, why, before=65.0):
@@ -275,7 +320,7 @@ def right_bends(carla, town_map, count, taken, why, before=65.0):
         end, _ = extend_forward(wp, AFTER_M)
         places.append(dict(meet=wp, trigger=trigger, way=[wp, end], points={}, params={'distance': before},
                            lanes=1, median=0.0, turn=round(turn)))
-    return farthest_first(places, count, taken, why)
+    return places
 
 
 # --- where the hazard is seen --------------------------------------------------------
@@ -485,7 +530,20 @@ def write_topic(topic, maps, carla, args, low, high):
     saved, k = [], 0
     for town, town_map in maps.items():
         why = collections.Counter()
-        places = list(spec['places'](carla, town_map, args.count, taken.get(town, ()), why))
+
+        def usable(place):
+            """True if everything the route needs can be worked out there."""
+            params = dict(place['params'], **spec['params'](1))
+            try:
+                if 'trigger' not in place:
+                    place['trigger'] = along(place['meet'], -float(params['distance']))
+                along(place['trigger'], 10.0)
+                spec['see'](place, params)
+                return extend_back(place['trigger'], LEAD_IN_M)[1] >= LEAD_IN_M - 0.5
+            except ValueError:
+                return False
+        near = taken.get(town, ())
+        places = farthest_first(spec['places'](carla, town_map, args.count, near, why), args.count, near, why, usable)
         print('%s  %-9s %d place(s)' % (topic, town, len(places)))
         if args.explain or not places:
             for reason, n in why.most_common():
@@ -495,8 +553,6 @@ def write_topic(topic, maps, carla, args, low, high):
             if k > 99:
                 raise SystemExit('Up to 99 places in all; use a smaller --count')
             params = dict(place['params'], **spec['params'](k))
-            if 'trigger' not in place:
-                place['trigger'] = place['meet'].previous(float(params['distance']))[0]
             light = spec['lights'][(k - 1) % len(spec['lights'])]
             digit, when, lit, sky = LIGHTS[light]
             start_yaw = heading(place['trigger'], along(place['trigger'], 10.0))
@@ -534,7 +590,8 @@ def write_topic(topic, maps, carla, args, low, high):
                               'approach_m': round(approach, 1), 'est_duration_s': round(duration, 1)})
                 print('   %s  at (%.0f, %.0f), ~%.0f s%s%s' % (
                     name, loc.x, loc.y, duration, ', sun %.0f deg %s' % (abs(sun), 'right' if sun > 0 else 'left') if when == 'sun' else '',
-                    ', no crosswalk here' if place.get('crosswalk') is False else ''))
+                    ', %s' % ('a sidewalk but no crosswalk on the map' if place['sidewalk'] else 'no crosswalk or sidewalk')
+                    if place.get('crosswalk') is False else ''))
     save_index(family, saved)
     return len(saved)
 
@@ -565,7 +622,14 @@ def main():
             print('%-9s skipped: no OpenDRIVE file under %s (Town12/13 need AdditionalMaps)' % (town, carla_root))
         else:
             maps[town] = town_map
-    counts = {t: write_topic(t, maps, carla, args, low, high) for t in wanted}
+    counts = {}
+    for topic in wanted:
+        try:
+            counts[topic] = write_topic(topic, maps, carla, args, low, high)
+        except Exception:                       # one topic's trouble must not cost the others
+            traceback.print_exc()
+            print('%s  stopped by the error above; the other topics go on' % topic)
+            counts[topic] = 0
     print('Saved ' + ', '.join('%d %s' % (n, t) for t, n in counts.items()) + ' routes to %s' % ROUTES)
     empty = [t for t, n in counts.items() if not n]
     if empty:

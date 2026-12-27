@@ -54,8 +54,9 @@ class Crosswalks:
     CELL_M = 50.0
 
     def __init__(self, town_map):
-        self._cells = {}
+        self._cells, self.corners = {}, 0
         for p in town_map.get_crosswalks():
+            self.corners += 1
             self._cells.setdefault(self._cell(p.x, p.y), []).append((p.x, p.y))
 
     def _cell(self, x, y):
