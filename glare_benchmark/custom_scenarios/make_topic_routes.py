@@ -26,6 +26,7 @@ drafts: running this again wipes that topic's. Keep the ones you like with
 """
 import argparse
 import collections
+import json
 import math
 import os
 import shutil
@@ -41,7 +42,8 @@ from make_routes import find_spots as straight_spots
 from tracks import Track, along, path_through, turn_between
 
 MIN_SPACING_M = 250.0
-CRUISE_MS, TURNING_MS = 8.3, 6.0      # the ego's speed, on the road and in a turn
+SIGNS = ('205', '206')               # OpenDRIVE types: give way, stop
+CRUISE_MS, TURNING_MS = 8.3, 8.0      # the ego's speed, on the road and in a turn
 FRONT_M, CAMERA_M = 2.45, 0.8         # its front bumper and front camera, ahead of its middle
 
 # The light of a place: digit in the id, by day or night, scenario parameters, weather changes.
@@ -91,12 +93,16 @@ def yaw_of(wp):
 
 def mouths(start, end):
     """(entry, exit) of a way through a junction: its lanes a metre outside it, so that looking either
-    up again from its written position can't land inside. (None, None) if a lane forks or ends there."""
+    up again from its written position can't land inside. (None, None) if a lane forks, ends or turns
+    off there."""
     entry, exit_wp = leave_junction(start, False), leave_junction(end, True)
     if entry is None or exit_wp is None:
         return None, None
     before, after = entry.previous(1.0), exit_wp.next(1.0)
     if len(before) != 1 or len(after) != 1 or before[0].is_junction or after[0].is_junction:
+        return None, None
+    # Where the ways out bend on after the junction lane, "straight" may in truth be a turn.
+    if abs(turn_of(turn_of(yaw_of(start), yaw_of(end)), turn_of(yaw_of(before[0]), yaw_of(after[0])))) > 12.0:
         return None, None
     return before[0], after[0]
 
@@ -195,6 +201,9 @@ def turns(carla, town_map, count, taken, why, right=False):
             continue
         s, sidewalk = crosswalks.at_mouth(exit_wp), sidewalk_beside(carla, exit_wp)
         lit = has_signal(ends[0], 60.0, (LIGHT,))
+        if not lit and has_signal(ends[0], 60.0, SIGNS):
+            why['a stop or give-way sign'] += 1
+            continue
         places.append(dict(meet=exit_wp, trigger=ends[0], way=[entry, exit_wp, ends[1]],
                            points={'entry_point': entry, 'exit_point': exit_wp},
                            params={'crossing_s': round(max(s if s is not None else 4.0, 1.0), 1),
@@ -204,9 +213,9 @@ def turns(carla, town_map, count, taken, why, right=False):
     return places
 
 
-def crossings(carla, town_map, count, taken, why, light=False, run_up=16.0, before=75.0, from_left=False):
+def crossings(carla, town_map, count, taken, why, light=None, run_up=16.0, before=75.0, from_left=False):
     """Straight ways through a junction that another road crosses straight, with traffic lights (light
-    True) or with neither light, stop nor give-way sign for the ego. from_left: the crosser comes from
+    True), or (light None) either with them or with neither stop nor give-way sign for the ego. from_left: the crosser comes from
     the ego's left, past the oncoming lane, on a two-way road."""
     places, tried = [], set()
     for jid, start, end, lanes in moves(carla, town_map):
@@ -228,8 +237,9 @@ def crossings(carla, town_map, count, taken, why, light=False, run_up=16.0, befo
         ends = ego_ends(entry, exit_wp, before, why)
         if ends is None:
             continue
-        if light != has_signal(ends[0], before + 10.0, (LIGHT,) if light else ('1000001', '205', '206')):
-            why['no traffic light' if light else 'a light, stop or give-way sign'] += 1
+        lit = has_signal(ends[0], before + 10.0, (LIGHT,))
+        if not lit and (light or has_signal(ends[0], before + 10.0, SIGNS)):
+            why['no traffic light' if light else 'a stop or give-way sign'] += 1
             continue
         ego = way(entry, exit_wp)
         if ego is None:
@@ -248,7 +258,7 @@ def crossings(carla, town_map, count, taken, why, light=False, run_up=16.0, befo
                 continue
             places.append(dict(meet=entry, trigger=ends[0], way=[entry, exit_wp, ends[1]],
                                points={'entry_point': entry, 'exit_point': exit_wp, 'side_point': side, 'across_point': far},
-                               params={}, junction=jid, signalised=light, lanes=1, median=0.0,
+                               params={'signals': 'green' if lit else 'none'}, junction=jid, signalised=lit, lanes=1, median=0.0,
                                entry=entry, exit=exit_wp, side=side, far=far, from_left=across > 0))
             break
         else:
@@ -284,6 +294,9 @@ def left_across(carla, town_map, count, taken, why):
             if other is None or ego.crossing(other) is None:
                 continue
             lit = has_signal(ends[0], 70.0, (LIGHT,))
+            if not lit and has_signal(ends[0], 70.0, SIGNS):
+                why['a stop or give-way sign'] += 1
+                break
             places.append(dict(meet=entry, trigger=ends[0], way=[entry, exit_wp, ends[1]],
                                points={'entry_point': entry, 'exit_point': exit_wp, 'oncoming_point': onc, 'onward_point': on},
                                params={'signals': 'yes' if lit else 'no'}, junction=jid, signalised=lit, lanes=1, median=0.0,
@@ -452,8 +465,7 @@ TOPICS = {
                 params=lambda k: {'distance': 85, 'speed': pick((1.2, 1.4, 1.0), k), 'walker': pick(WALKERS, k)},
                 lights=('sun', 'sun', 'sunwet')),
     'T05': dict(name='Cyclist', scenario='GlareJunctionCrossing', places=crossings, see=see_crosser, watch='vehicle', gap=(-1, 16),
-                params=lambda k: {'crosser': 'bicycle', 'crosser_model': pick(BICYCLES, k), 'speed': pick((3.5, 3.0, 4.0), k),
-                                  'signals': 'none'},
+                params=lambda k: {'crosser': 'bicycle', 'crosser_model': pick(BICYCLES, k), 'speed': pick((3.5, 3.0, 4.0), k)},
                 lights=('sun', 'sun', 'sunwet')),
     'T06': dict(name='Motorcycle', scenario='GlareLeftTurnAcross', places=left_across, see=see_oncoming, watch='vehicle', gap=(-6, 8),
                 params=lambda k: {'speed': pick((10.0, 9.0, 11.0), k), 'follow_gap': pick((9, 7, 12), k)},
@@ -520,9 +532,24 @@ def route_xml(route_id, town, scenario, params, place, first, start_yaw, weather
     return ET.ElementTree(routes)
 
 
+def other_places(family):
+    """{town: [(x, y), ...]} of the drafts of every other family: a place that always meant the same
+    topic would let a model learn the place instead of the hazard, and so would a shared one."""
+    places, path = {}, os.path.join(ROUTES, 'index.json')
+    if os.path.exists(path):
+        with open(path, encoding='utf-8') as fh:
+            for draft in json.load(fh)['scenarios']:
+                if draft['family'] != family:
+                    places.setdefault(draft['town'], []).append(tuple(draft['meet']))
+    return places
+
+
 def write_topic(topic, maps, carla, args, low, high):
     spec, family, code = TOPICS[topic], topic.lower(), topic[:3]
-    taken = used_places(family, code) if args.new_places else {}      # before the drafts are wiped
+    taken = other_places(family)                                      # each topic at places of its own
+    if args.new_places:                                               # before the drafts are wiped
+        for town, spots in used_places(family, code).items():
+            taken.setdefault(town, []).extend(spots)
     out = os.path.join(ROUTES, family)
     if os.path.isdir(out):
         shutil.rmtree(out)

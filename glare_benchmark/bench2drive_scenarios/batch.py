@@ -54,6 +54,7 @@ FIRST_PORT, FIRST_TM_PORT = 30000, 50000    # the first GPU's; each next one 100
 IN_LANE_M = 10.0          # ego to pedestrian, centre to centre, as they enter its lane
 PULL_OUT_M = (1.0, 20.0)  # ego's front to the conflict point, as the side-road car enters its lane
 HIDDEN_STEPS, HIDDEN_SHARE = 5, 0.33
+SUN_SHARE = 0.5                             # of the sun must be in view, on average, in a low-sun run
 LATE_S, LATE_SHARE = 2.0, 0.4               # and the glare must still hide it this much of the last seconds
 WATCH_S = 5.0                               # how long before a topic's critical moment to look
 GIVE_UP_AFTER = 3         # hazard runs of a type, all BAD
@@ -117,11 +118,22 @@ def verdict(steps, last):
 
 
 def sun_seen(run_dir, first, last):
-    """Mean share of the sun not hidden by buildings or trees in CAM_FRONT between two frames."""
+    """Mean share of the sun not hidden by buildings or trees in CAM_FRONT between two frames, or
+    None if it wasn't recorded there."""
     with open(os.path.join(run_dir, 'glare_log.jsonl'), encoding='utf-8') as fh:
         seen = [e['sun']['visible'] for e in map(json.loads, filter(str.strip, fh))
                 if e['camera'] == 'CAM_FRONT' and 'sun' in e and first <= e['frame'] <= last]
-    return sum(seen) / len(seen) if seen else 0.0
+    return sum(seen) / len(seen) if seen else None
+
+
+def with_sun(name, why, run_dir, first, last):
+    """A low-sun run's grade: not GOOD if something stood in front of the sun for most of it."""
+    share = sun_seen(run_dir, first, last)
+    if share is None:
+        return name, why
+    if name == 'GOOD' and share < SUN_SHARE:
+        name, why = 'CHECK', 'something blocks the sun'
+    return name, why and why + ' (%.0f%% of the sun in view)' % (100 * share)
 
 
 def grade_pull_out(events, control, run_dir):
@@ -142,8 +154,8 @@ def grade_pull_out(events, control, run_dir):
         return 'BAD', 'the ego was there or past as the car entered the lane', gap, share
     if gap > PULL_OUT_M[1]:
         return 'BAD', 'the ego was not close as the car entered the lane', gap, share
-    name, why = verdict(steps, last)
-    return name, why and why + ' (%.0f%% of the sun in view)' % (100 * sun_seen(run_dir, first, last)), gap, share
+    name, why = with_sun(*verdict(steps, last), run_dir, first, last)
+    return name, why, gap, share
 
 
 # What the glare agent writes about each kind of hazard.
@@ -173,8 +185,8 @@ def grade_topic(events, info, run_dir):
     if not steps:
         return 'CHECK', 'the hazard was not in view of a front camera', gap, share
     name, why = verdict(steps, last)
-    if why and info.get('light') == 'sun':
-        why += ' (%.0f%% of the sun in view)' % (100 * sun_seen(run_dir, last - WATCH_S * 10, last))
+    if info.get('light') == 'sun':
+        name, why = with_sun(name, why, run_dir, last - WATCH_S * 10, last)
     return name, why, gap, share
 
 

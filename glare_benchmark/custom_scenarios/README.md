@@ -300,8 +300,11 @@ collisions mean something once DeepSight drives (`--driver deepsight`).
 python make_topic_routes.py T04 T09 --towns Town12,Town13 --count 8 --explain
 ```
 
-Then, from `../bench2drive_scenarios`, look whether the sun is in view at those
-places (seconds each, before runs of 40 minutes), and run them:
+Every topic gets places of its own, away from the other topics' drafts. Then, from
+`../bench2drive_scenarios`, look whether the sun is in view at those places, or, at
+night, whether there are street lights (seconds each, before runs of 40 minutes).
+`--keep 4` leaves up to 4 in the sun and 4 at night per topic and town. It works on
+`side_road` (T13) too. Then run them:
 
 ```bash
 python scout.py --family t04,t09 --gpu 1 --keep 4

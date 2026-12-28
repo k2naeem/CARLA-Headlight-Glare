@@ -39,6 +39,7 @@ from make_routes import (AFTER_M, CONDITIONS, DURATION_S, LEAD_IN_M, NIGHT, ROUT
                          durations, estimate_s, extend_back, extend_forward, heading, load_map,
                          oncoming_if_two_way, position, save_index, spread, used_places, walk)
 from junction_roads import LEFT_TURN_DEG, has_signal, leave_junction, turn_of
+from tracks import along
 
 FAMILY = 'side_road'
 TOPIC = 'T13'
@@ -152,6 +153,15 @@ def find_spots(carla, town_map, count, distance, lanes, taken, why):
     return spots
 
 
+def looks(entry):
+    """[x, y, z, yaw] of the ego as the car pulls out, from near to far, for scout.py."""
+    found = []
+    for d in (7, 11, 15, 19, 23, 27):
+        t = along(entry, -float(d)).transform
+        found.append([round(v, 1) for v in (t.location.x, t.location.y, t.location.z, t.rotation.yaw)])
+    return found
+
+
 def route_xml(route_id, town, params, spot, first, weather):
     """The route file. Its heading attribute is the ego's road's, which run.py --sun places the sun by."""
     routes = ET.Element('routes')
@@ -253,7 +263,9 @@ def main():
                               'condition': condition, 'town': town, 'file': os.path.relpath(path, ROUTES),
                               'meet': [round(loc.x, 1), round(loc.y, 1)], 'junction': spot['junction'],
                               'signalised': False, 'lanes': spot['lanes'], 'median_m': spot['median'],
-                              'light': 'sun', 'sun_offset': -float(SUN_LEFT[(k - 1) % len(SUN_LEFT)]), 'approach_m': round(approach, 1),
+                              'light': 'sun', 'sun_offset': -float(SUN_LEFT[(k - 1) % len(SUN_LEFT)]),
+                              'looks': looks(spot['entry']), 'heading': round(heading(spot['trigger'], spot['entry']), 1),
+                              'approach_m': round(approach, 1),
                               'est_duration_s': round(duration, 1)})
                 print('   %s  junction %d at (%.0f, %.0f), approach %.0f m, ~%.0f s, %d lane(s) each way%s'
                       % (name, spot['junction'], loc.x, loc.y, approach, duration, spot['lanes'],

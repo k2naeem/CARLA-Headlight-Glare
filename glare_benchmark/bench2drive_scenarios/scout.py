@@ -1,15 +1,17 @@
-"""Look at the places of the low-sun drafts before running them: is the sun in view there?
+"""Look at the drafts' places before running them: is the sun in view, or are there street lights?
 
 A run in the sun takes about 40 minutes, and buildings or trees hid the sun at 3 of the first
 8 junctions. This starts a CARLA of its own, stands a camera where the ego will be in the last
 seconds before each hazard (the drafts' `looks`, from make_topic_routes.py), puts the sun where
-the run will, and measures how much of it is in open sky. It takes seconds per place.
+the run will, and measures how much of it is in open sky. At places run at night with the street
+lights on or dimmed it counts them: with none it would be pitch dark. It takes seconds per place.
 
     python scout.py --family t04,t09 --gpu 1                 # a table and pictures
-    python scout.py --family t04,t09 --gpu 1 --keep 4        # and leave the best 4 sunny places a town
+    python scout.py --family t04,side_road --gpu 1 --keep 4   # and leave the best 4 places a town
 
 Ask make_topic_routes.py for more places than you need (--count 8), then --keep the best.
---keep removes the other sun drafts (night ones stay), so do it before batch.py run. Pictures (without glare | with it, from far to near) go to
+--keep leaves up to that many places in the sun and as many at night, and removes the other
+drafts, so do it before batch.py run. Pictures (without glare | with it, from far to near) go to
 custom_scenarios/routes/<topic>/scout/.
 
 It needs the same environment as run.py: the glare env and CARLA_ROOT.
@@ -30,6 +32,8 @@ ROUTES = runner.CUSTOM_ROUTES
 CAMERA_X, CAMERA_Z = 0.8, 1.6               # the front camera on the ego
 WIDTH, HEIGHT, FOV = 800, 450, 70.0
 CLEAR = 0.5                                 # mean share of the sun in view for a place to count as clear
+LAMPS_M = 130.0                             # street lights this near count (glare_popout.py's DARK_RADIUS_M)
+MIN_LAMPS = 4
 SIDE_YAW = 55.0                             # the side front cameras' yaw, for a sun beyond the front one's view
 
 
@@ -113,6 +117,13 @@ class Scout:
             images.append(image)
         return images[0], images[1], eye.get_matrix()
 
+    def lamps(self, place):
+        """How many street lights there are around [x, y, z, yaw]."""
+        self.look(place, 0.0, 60)                       # time for the place to load
+        here = self.carla.Location(x=place[0], y=place[1], z=place[2])
+        lights = self.world.get_lightmanager().get_all_lights(self.carla.LightGroup.Street)
+        return sum(light.location.distance(here) < LAMPS_M for light in lights)
+
     def close(self):
         for camera in self.cameras.values():
             if camera[1] is not None:
@@ -154,26 +165,35 @@ def check(scout, draft, picture):
 
 
 def choose(places, keep):
-    """The ids of the drafts to drop: every place in the sun but the `keep` clearest of each topic
-    and town. Places run at night need no sun and stay."""
+    """The ids of the drafts to drop: of each topic and town, every place in the sun but the `keep`
+    clearest, and every place at night but the first `keep` that have the street lights they need."""
     drop, groups = [], {}
-    for (family, town, _), drafts in places.items():
-        if 'sun_in_view' in drafts[0]:
-            groups.setdefault((family, town), []).append(drafts)
-    for group in groups.values():
-        group.sort(key=lambda drafts: -drafts[0]['sun_in_view'])
-        for n, drafts in enumerate(group):
-            if n >= keep or drafts[0]['sun_in_view'] < CLEAR:
-                drop += [d['id'] for d in drafts]
+    for (family, town, _), drafts in sorted(places.items()):
+        groups.setdefault((family, town, drafts[0]['light']), []).append(drafts)
+    for (_, _, light), group in groups.items():
+        if light == 'sun':
+            group.sort(key=lambda drafts: -drafts[0].get('sun_in_view', 0.0))
+        fit = [drafts for drafts in group if fits(drafts[0])][:keep]
+        drop += [d['id'] for drafts in group if drafts not in fit for d in drafts]
     return drop
+
+
+def fits(draft):
+    if draft['light'] == 'sun':
+        return draft.get('sun_in_view', 0.0) >= CLEAR
+    return not needs_lamps(draft) or draft.get('street_lamps', 0) >= MIN_LAMPS
+
+
+def needs_lamps(draft):
+    return draft['light'] != 'sun' and draft['condition'] != 'dark'
 
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('--family', required=True, help='topics of make_topic_routes.py, comma-separated (t04,t09)')
+    ap.add_argument('--family', required=True, help='families, comma-separated: topics of make_topic_routes.py (t04,t09) and side_road')
     ap.add_argument('--gpu', type=int, default=0)
     ap.add_argument('--port', type=int, default=36000)
-    ap.add_argument('--keep', type=int, help='leave only this many sunny places per topic and town, the clearest ones')
+    ap.add_argument('--keep', type=int, help='leave this many places per topic and town in the sun, the clearest, and as many at night')
     ap.add_argument('--carla', help='CARLA 0.9.15 folder (default $CARLA_ROOT)')
     args = ap.parse_args()
     root = runner.carla_dir(args)
@@ -186,25 +206,34 @@ def main():
         if d['family'] in families and d.get('looks'):
             places.setdefault((d['family'], d['town'], d['id'][-2:]), []).append(d)
     if not places:
-        sys.exit('No drafts of %s with places to look at (custom_scenarios/make_topic_routes.py writes them)' % args.family)
-    sunny = {key: drafts for key, drafts in places.items() if drafts[0]['light'] == 'sun'}
-    print('%d place(s), %d of them in the sun' % (len(places), len(sunny)))
+        sys.exit('No drafts of %s with places to look at: write them with custom_scenarios/make_topic_routes.py '
+                 'or make_side_road_routes.py' % args.family)
+    look_at = {key: drafts for key, drafts in places.items() if drafts[0]['light'] == 'sun' or needs_lamps(drafts[0])}
+    print('%d place(s), %d of them in the sun' % (len(places), sum(d[0]['light'] == 'sun' for d in places.values())))
 
-    if sunny:
+    if look_at:
         sys.path[:0] = [os.path.join(root, 'PythonAPI', 'carla'), runner.REPO]
         import carla
         server = start_carla(root, args.gpu, args.port)
         try:
             client = connect(carla, args.port, server)
-            for town in sorted({key[1] for key in sunny}):
+            for town in sorted({key[1] for key in look_at}):
                 scout = Scout(carla, client, town)
                 try:
-                    for key in sorted(k for k in sunny if k[1] == town):
-                        draft = sunny[key][0]
+                    for key in sorted(k for k in look_at if k[1] == town):
+                        draft = look_at[key][0]
+                        if needs_lamps(draft):
+                            n = scout.lamps(draft['looks'][0])
+                            for d in look_at[key]:
+                                d['street_lamps'] = n
+                            print('%-4s %-8s place %s  %d street lights  %s' % (
+                                key[0].upper(), town, key[2], n, 'lit' if n >= MIN_LAMPS else 'NONE HERE' if not n else 'TOO FEW'),
+                                flush=True)
+                            continue
                         picture = os.path.join(ROUTES, key[0], 'scout', '%s_%s.jpg' % (draft['id'], town))
                         seen = check(scout, draft, picture)
                         share = round(sum(seen) / len(seen), 2)
-                        for d in sunny[key]:
+                        for d in look_at[key]:
                             d['sun_in_view'] = share
                         print('%-4s %-8s place %s  sun in view %3d%%  (%s, far to near)  %s' % (
                             key[0].upper(), town, key[2], round(100 * share), ' '.join('%d' % round(100 * s) for s in seen),

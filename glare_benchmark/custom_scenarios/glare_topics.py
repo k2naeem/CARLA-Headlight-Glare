@@ -143,13 +143,28 @@ class WalkTrack(AtomicBehavior):
 
 
 class Appear(AtomicBehavior):
-    """Puts a vehicle that was kept out of sight on the road, once the background traffic has gone."""
+    """Puts a vehicle that was kept out of sight on the road, once the background traffic has gone.
+    It waits while another vehicle is on the spot: put into one, it would be thrown into the air."""
+
+    AHEAD_M, ASIDE_M = 7.0, 2.2        # another vehicle's middle this near is in the way
 
     def __init__(self, actor, transform, name='Appear'):
         super().__init__(name, actor)
         self._transform = transform
 
+    def _taken(self):
+        spot, f = self._transform.location, self._transform.get_forward_vector()
+        for other in CarlaDataProvider.get_world().get_actors().filter('vehicle.*'):
+            here = other.get_location()
+            x, y = here.x - spot.x, here.y - spot.y
+            if (other.id != self._actor.id and abs(here.z - spot.z) < 5.0
+                    and abs(x * f.x + y * f.y) < self.AHEAD_M and abs(y * f.x - x * f.y) < self.ASIDE_M):
+                return True
+        return False
+
     def update(self):
+        if self._taken():
+            return RUNNING
         self._actor.set_transform(self._transform)
         self._actor.set_target_velocity(carla.Vector3D(0.0, 0.0, 0.0))
         self._actor.set_simulate_physics(True)
@@ -159,6 +174,8 @@ class Appear(AtomicBehavior):
 class SetSignals(AtomicBehavior):
     """Holds the traffic lights of the ego's junction. `phase()` is 'ego' (the ego's way and the
     one opposite have green) or 'cross' (the roads that cross it have). Never finishes on its own."""
+
+    HEAD_WITHIN_M = 15.0        # the light's heads are no farther than this from its mast
 
     def __init__(self, entry_wp, phase, name='SetSignals'):
         super().__init__(name)
@@ -196,15 +213,23 @@ class SetSignals(AtomicBehavior):
         out = os.environ.get('GLARE_OUTPUT')
         if own is None or not out:
             return
-        at, boxes = own.get_transform(), []
+        at, boxes, given = own.get_transform(), [], []
+        mast = [at.location.x, at.location.y, at.location.z]
         for box in own.get_light_boxes():
-            place = box.location
-            if place.distance(at.location) > 60.0:          # given relative to the light
-                place = at.transform(carla.Location(x=place.x, y=place.y, z=place.z))
-            boxes.append({'location': [place.x, place.y, place.z],
-                          'extent': [box.extent.x, box.extent.y, box.extent.z], 'yaw': box.rotation.yaw})
+            raw = box.location
+            given.append([raw.x, raw.y, raw.z])
+            # In the world's coordinates or the light's own; on a large map maybe in neither.
+            for place in (raw, at.transform(carla.Location(x=raw.x, y=raw.y, z=raw.z))):
+                if math.dist([place.x, place.y, place.z], mast) < self.HEAD_WITHIN_M:
+                    boxes.append({'location': [place.x, place.y, place.z],
+                                  'extent': [box.extent.x, box.extent.y, box.extent.z], 'yaw': box.rotation.yaw})
+                    break
+        if not boxes:                       # then whatever is labelled a traffic light around its mast
+            r = self.HEAD_WITHIN_M * 0.6
+            boxes.append({'location': [mast[0], mast[1], mast[2] + 5.0],
+                          'extent': [r, r, 3.0], 'yaw': 0.0})
         with open(os.path.join(out, 'watched_signal.json'), 'w', encoding='utf-8') as fh:
-            json.dump({'light': own.id, 'boxes': boxes}, fh)
+            json.dump({'light': own.id, 'at': mast, 'boxes': boxes, 'given': given}, fh)
 
     def update(self):
         ego_green = self._phase() == 'ego'
@@ -359,7 +384,7 @@ class _Topic(BasicScenario):
         if self._turn_s is None:
             return gap / speed
         before = min(max(self._turn_s - self.ego_s() - self.ego.bounding_box.extent.x, 0.0), max(gap, 0.0))
-        return before / speed + (gap - before) / min(speed, self._number('turn_speed', 6.0))
+        return before / speed + (gap - before) / min(speed, self._number('turn_speed', 8.0))
 
     def _in_lane(self, actor, half=1.75):
         """True once part of `actor` is within `half` m of the middle of the ego's way, ahead of it."""
@@ -380,8 +405,13 @@ class _Topic(BasicScenario):
             self._was_started = True
             log_event('hazard_start', **self.state())
 
+    def _on_road(self):
+        """False while the hazard is still kept out of sight under the road."""
+        here, ego = CarlaDataProvider.get_location(self._actor), CarlaDataProvider.get_location(self.ego)
+        return abs(here.z - ego.z) < 20.0
+
     def critical(self):
-        return self._actor is not None and self._in_lane(self._actor)
+        return self._actor is not None and self._on_road() and self._in_lane(self._actor)
 
     def state(self):
         here = CarlaDataProvider.get_location(self.ego)
@@ -491,8 +521,8 @@ class GlareTurnCrosswalk(_Topic):
     Parameters: entry_point and exit_point (the ends of the ego's way through the junction),
     crossing_s (how far into the new road they cross, m), side ('far' or 'near' kerb they come
     from), walker, speed (m/s), early (seconds before the ego gets there that they are in the
-    middle of its lane), turn_speed (the ego's in the turn, m/s, as far as is known), glare_car ('on': a lit car waits right behind the crossing, facing the
-    ego), signals ('yes' if the junction has traffic lights: the ego gets green), and the
+    middle of its lane), turn_speed (the fastest the ego takes the turn, m/s), glare_car ('on': a
+    lit car waits right behind the crossing, facing the ego), signals ('yes' if the junction has traffic lights: the ego gets green), and the
     common ones: hazard, street_lights, beams.
 
     At night they cross in front of the waiting car's lamps. By day the sun stands low over
